@@ -1,7 +1,19 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
-  <rect width="64" height="64" rx="16" fill="#09090B" />
-  <rect x="2" y="2" width="60" height="60" rx="14" stroke="#C8FF00" stroke-opacity="0.35" stroke-width="2" />
-  <path d="M32 14V39" stroke="#C8FF00" stroke-width="5.5" stroke-linecap="round" />
-  <path d="M20 29L32 41L44 29" stroke="#C8FF00" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" />
-  <path d="M18 48H46" stroke="#F5F5F2" stroke-width="4.5" stroke-linecap="round" />
+  <defs>
+    <linearGradient id="bgGrad" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C52FCD" />
+      <stop offset="48%" stop-color="#EE45AB" />
+      <stop offset="76%" stop-color="#FF7171" />
+      <stop offset="100%" stop-color="#FFAD49" />
+    </linearGradient>
+    <linearGradient id="gloss" x1="32" y1="4" x2="32" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="18" fill="url(#bgGrad)" />
+  <rect x="5" y="4" width="54" height="26" rx="13" fill="url(#gloss)" />
+  <path d="M32 15V38" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" />
+  <path d="M21 29L32 40L43 29" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M19 48H45" stroke="#FFFFFF" stroke-width="4.8" stroke-linecap="round" stroke-opacity="0.95" />
 </svg>
