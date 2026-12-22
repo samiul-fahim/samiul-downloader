@@ -3,6 +3,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import json
 import os
 import re
 import secrets
@@ -18,16 +19,20 @@ from typing import Any, Deque, Dict, List, Optional
 from urllib.parse import quote, urlparse
 
 import yt_dlp
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
-# Security & Runtime Configuration (Zero-PII / Zero-Log Architecture)
+# Security, Privacy & Encrypted Admin Store Configuration
 # ---------------------------------------------------------------------------
 APP_START_TIME = time.time()
-EPHEMERAL_SALT = secrets.token_bytes(32)  # Rotated on every server boot; raw IPs are never stored
+EPHEMERAL_SALT = secrets.token_bytes(32)
+
+DATA_DIR = Path(os.getenv("APP_DATA_DIR", str(Path(tempfile.gettempdir()) / "samiul_downloader_vault")))
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+STORE_FILE = DATA_DIR / "vault_state.enc"
 
 TEMP_ROOT = Path(tempfile.gettempdir()) / "samiul_downloader_ephemeral"
 TEMP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -40,9 +45,173 @@ ALLOWED_ORIGINS_ENV = os.getenv(
     "https://samiul-fahim.github.io,http://localhost:5173,http://127.0.0.1:5173",
 ).strip()
 
+# Master secret used for HMAC session signing & at-rest vault encryption
+MASTER_SECRET = os.getenv("VAULT_SECRET_KEY", "").strip() or "samiul-fahim-ats25-vault-master-2026"
+DEFAULT_ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "Samiul@2026")
+ADMIN_SESSION_TTL = 12 * 3600  # 12 hours
+
 DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 JOBS: Dict[str, Dict[str, Any]] = {}
 RATE_BUCKETS: Dict[str, Deque[float]] = {}
+
+
+def _derive_key(purpose: bytes) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", MASTER_SECRET.encode("utf-8"), purpose, 120_000, dklen=32)
+
+
+STORE_ENC_KEY = _derive_key(b"samiul-store-enc-v1")
+STORE_MAC_KEY = _derive_key(b"samiul-store-mac-v1")
+TOKEN_SIGN_KEY = _derive_key(b"samiul-token-sign-v1")
+
+
+def _stream_cipher(data: bytes, key: bytes, nonce: bytes) -> bytes:
+    """Stdlib CTR-style authenticated stream cipher using SHA-256 keystream blocks."""
+    out = bytearray(len(data))
+    block_idx = 0
+    pos = 0
+    while pos < len(data):
+        ks = hashlib.sha256(key + nonce + block_idx.to_bytes(8, "big")).digest()
+        chunk_len = min(len(ks), len(data) - pos)
+        for i in range(chunk_len):
+            out[pos + i] = data[pos + i] ^ ks[i]
+        pos += chunk_len
+        block_idx += 1
+    return bytes(out)
+
+
+def encrypt_blob(obj: Dict[str, Any]) -> bytes:
+    raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    nonce = secrets.token_bytes(16)
+    ct = _stream_cipher(raw, STORE_ENC_KEY, nonce)
+    mac = hmac.new(STORE_MAC_KEY, nonce + ct, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(nonce + mac + ct)
+
+
+def decrypt_blob(payload: bytes) -> Optional[Dict[str, Any]]:
+    try:
+        blob = base64.urlsafe_b64decode(payload)
+        if len(blob) < 48:
+            return None
+        nonce, mac, ct = blob[:16], blob[16:48], blob[48:]
+        expected = hmac.new(STORE_MAC_KEY, nonce + ct, hashlib.sha256).digest()
+        if not hmac.compare_digest(mac, expected):
+            return None
+        raw = _stream_cipher(ct, STORE_ENC_KEY, nonce)
+        return json.loads(raw.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def hash_password(password: str, salt_hex: Optional[str] = None) -> Dict[str, str]:
+    salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, 200_000, dklen=32)
+    return {"salt": salt.hex(), "hash": dk.hex()}
+
+
+def verify_password(password: str, stored: Dict[str, str]) -> bool:
+    try:
+        cand = hash_password(password, stored["salt"])
+        return hmac.compare_digest(cand["hash"], stored["hash"])
+    except Exception:
+        return False
+
+
+def create_admin_token() -> str:
+    exp = int(time.time()) + ADMIN_SESSION_TTL
+    nonce = secrets.token_urlsafe(12)
+    body = f"{exp}.{nonce}"
+    sig = hmac.new(TOKEN_SIGN_KEY, body.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def verify_admin_token(auth_header: Optional[str]):
+    if not auth_header or not auth_header.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    token = auth_header[7:].strip()
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise HTTPException(status_code=401, detail="Invalid session token.")
+    exp_str, nonce, sig = parts
+    try:
+        exp = int(exp_str)
+    except ValueError:
+        raise HTTPException(status_code=401, detail="Invalid session token.")
+    if time.time() > exp:
+        raise HTTPException(status_code=401, detail="Session expired. Please sign in again.")
+    expected = hmac.new(
+        TOKEN_SIGN_KEY, f"{exp_str}.{nonce}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=401, detail="Invalid session signature.")
+
+
+def default_vault_state() -> Dict[str, Any]:
+    return {
+        "admin_auth": hash_password(DEFAULT_ADMIN_PASSWORD),
+        "settings": {
+            "brand_suffix": "Samiul Downloader",
+            "show_donation": True,
+            "donation_title": "আপনার ভালোবাসা ও সাপোর্টেই আমাদের পথচলা ❤️",
+            "donation_message": (
+                "এই ওয়েবসাইটটি সবার জন্য সম্পূর্ণ ফ্রি এবং বিজ্ঞাপনমুক্ত রাখতে প্রতি মাসে "
+                "হাই-স্পিড সার্ভার ও রক্ষণাবেক্ষণ খরচ বহন করতে হয়। কোনো বিরক্তিকর অ্যাড ছাড়াই "
+                "যাতে আপনারা আজীবন ৪কে কোয়ালিটিতে ফ্রি ডাউনলোড করতে পারেন, তাই আপনার সামান্য "
+                "ভালোবাসা ও ডোনেশন আমাকে আরও নতুন অসাধারণ ফিচার বানাতে দারুণভাবে অনুপ্রাণিত করবে!"
+            ),
+            "donation_methods": [
+                {
+                    "id": "bkash",
+                    "label": "bKash (Personal)",
+                    "number": "01700-000000",
+                    "note": "Send Money",
+                    "color": "#E2136E",
+                },
+                {
+                    "id": "nagad",
+                    "label": "Nagad (Personal)",
+                    "number": "01800-000000",
+                    "note": "Send Money",
+                    "color": "#F6921E",
+                },
+                {
+                    "id": "rocket",
+                    "label": "Rocket (Personal)",
+                    "number": "01900-000000",
+                    "note": "Send Money",
+                    "color": "#8C3494",
+                },
+            ],
+            "show_feedback": True,
+            "show_coming_soon": True,
+            "announcement_text": "",
+            "ga_measurement_id": os.getenv("GA_MEASUREMENT_ID", "").strip(),
+        },
+        "feedbacks": [],
+    }
+
+
+def load_vault_state() -> Dict[str, Any]:
+    if STORE_FILE.is_file():
+        loaded = decrypt_blob(STORE_FILE.read_bytes())
+        if loaded and "settings" in loaded and "admin_auth" in loaded:
+            return loaded
+    state = default_vault_state()
+    save_vault_state(state)
+    return state
+
+
+def save_vault_state(state: Dict[str, Any]):
+    try:
+        STORE_FILE.write_bytes(encrypt_blob(state))
+        try:
+            os.chmod(STORE_FILE, 0o600)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+VAULT_STATE: Dict[str, Any] = load_vault_state()
 
 
 def find_ffmpeg_location() -> Optional[str]:
@@ -62,7 +231,6 @@ FFMPEG_LOCATION = find_ffmpeg_location()
 
 
 def prepare_cookies_file() -> Optional[str]:
-    """Optional Netscape cookies support via YTDLP_COOKIES_B64 or YTDLP_COOKIES_PATH."""
     path_env = os.getenv("YTDLP_COOKIES_PATH", "").strip()
     if path_env and Path(path_env).is_file():
         return path_env
@@ -101,11 +269,10 @@ def check_rate_limit(request: Request, bucket: str, limit: int, window_sec: int 
     if len(q) >= limit:
         raise HTTPException(
             status_code=429,
-            detail="Too many requests. Please wait a few seconds and try again.",
+            detail="Too many requests. Please wait a moment and try again.",
         )
     q.append(now)
 
-    # Bound memory of rate-limit table
     if len(RATE_BUCKETS) > 2000:
         stale = [k for k, v in list(RATE_BUCKETS.items()) if not v or now - v[-1] > window_sec]
         for k in stale:
@@ -148,9 +315,8 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(
-    title="Samiul Downloader API",
-    description="Zero-Log, Security-Hardened Multi-Platform Media Engine by Samiul Fahim.",
-    version="2.0.0",
+    title="Samiul Media Service",
+    version="3.0.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -167,8 +333,8 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
     allow_credentials=False,
-    allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Job-Token"],
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Job-Token", "Authorization"],
     expose_headers=["Content-Disposition", "Content-Length"],
 )
 
@@ -187,20 +353,20 @@ async def security_headers_middleware(request: Request, call_next):
 
 
 # ---------------------------------------------------------------------------
-# SSRF Validation, Auth & Formatting Helpers
+# SSRF Validation, Auth & Media Helpers
 # ---------------------------------------------------------------------------
 def validate_public_url(raw_url: str) -> str:
     url = raw_url.strip()
     if not url:
-        raise HTTPException(status_code=400, detail="Please enter a valid media URL.")
+        raise HTTPException(status_code=400, detail="Please enter a valid video or audio link.")
     if len(url) > 2048:
-        raise HTTPException(status_code=400, detail="URL exceeds maximum length.")
+        raise HTTPException(status_code=400, detail="Link is too long.")
 
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise HTTPException(status_code=400, detail="URL must start with http:// or https://")
+        raise HTTPException(status_code=400, detail="Link must start with http:// or https://")
     if parsed.username or parsed.password:
-        raise HTTPException(status_code=400, detail="Embedded URL credentials are not permitted.")
+        raise HTTPException(status_code=400, detail="Embedded URL credentials are not allowed.")
 
     hostname = (parsed.hostname or "").lower().strip()
     blocked_hosts = {"localhost", "127.0.0.1", "0.0.0.0", "::1", "metadata.google.internal"}
@@ -235,13 +401,13 @@ def validate_public_url(raw_url: str) -> str:
 def verify_job_token(job: Dict[str, Any], token: Optional[str]):
     expected = job.get("token", "")
     if not token or not expected or not hmac.compare_digest(token, expected):
-        raise HTTPException(status_code=403, detail="Unauthorized or expired download token.")
+        raise HTTPException(status_code=403, detail="Unauthorized or expired download session.")
 
 
-def sanitize_filename(name: str, fallback: str = "samiul-media") -> str:
+def sanitize_filename(name: str, fallback: str = "Video") -> str:
     cleaned = re.sub(r'[\\/*?:"<>|\r\n\t]+', " ", name or "").strip()
     cleaned = re.sub(r"\s+", " ", cleaned)
-    return (cleaned or fallback)[:110]
+    return (cleaned or fallback)[:95]
 
 
 def format_duration(seconds: Optional[float]) -> str:
@@ -268,23 +434,23 @@ def is_youtube_url(url: str) -> bool:
     return any(h in host for h in ("youtube.com", "youtu.be"))
 
 
-def friendly_ytdlp_error(exc: Exception) -> str:
+def is_tiktok_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "tiktok.com" in host
+
+
+def friendly_media_error(exc: Exception) -> str:
     msg = str(exc)
     low = msg.lower()
     if "sign in to confirm" in low or "confirm you’re not a bot" in low or "confirm you're not a bot" in low:
-        return (
-            "YouTube requested bot verification on this shared cloud server IP. "
-            "Add YTDLP_COOKIES_B64 in Render Environment Variables to unlock uninterrupted YouTube access."
-        )
+        return "This video temporarily requires verification on the source platform. Please try another link or try again shortly."
     if "private video" in low or "login required" in low:
-        return "This video is private or requires an account login on the source platform."
+        return "This video is private or restricted on the source platform."
     if "video unavailable" in low or "unavailable" in low:
         return "This media is unavailable, deleted, or region-restricted."
     if "unsupported url" in low:
-        return "This URL is not supported. Please paste a direct video or audio link."
-    clean = re.sub(r"\x1b\[[0-9;]*m", "", msg)
-    clean = re.sub(r"^ERROR:\s*(\[[^\]]+\]\s*[^:]+:\s*)?", "", clean).strip()
-    return clean[:240] or "Failed to process this media link."
+        return "Unsupported link. Please paste a direct public video or audio URL."
+    return "Could not fetch this media link right now. Please verify the link is public and try again."
 
 
 def base_ydl_opts(yt_client_fallback: bool = False) -> Dict[str, Any]:
@@ -320,10 +486,8 @@ def base_ydl_opts(yt_client_fallback: bool = False) -> Dict[str, Any]:
 
 
 def extract_with_resilience(url: str) -> Dict[str, Any]:
-    """Tries standard extraction first, then automatic multi-client fallback for YouTube."""
     attempts = [False, True] if is_youtube_url(url) else [False]
     last_exc: Optional[Exception] = None
-
     for use_fallback in attempts:
         try:
             opts = base_ydl_opts(yt_client_fallback=use_fallback)
@@ -331,7 +495,7 @@ def extract_with_resilience(url: str) -> Dict[str, Any]:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
                 if not info:
-                    raise ValueError("Could not extract media metadata.")
+                    raise ValueError("Empty info")
                 if "entries" in info and info["entries"]:
                     first = next((e for e in info["entries"] if e), None)
                     if first:
@@ -340,13 +504,25 @@ def extract_with_resilience(url: str) -> Dict[str, Any]:
         except Exception as exc:
             last_exc = exc
             continue
-
     raise last_exc or RuntimeError("Failed to analyze URL.")
 
 
-def build_quality_options(info: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]]]:
-    formats = info.get("formats") or []
+def _is_watermarked(fmt: Dict[str, Any]) -> bool:
+    note = str(fmt.get("format_note") or "").lower()
+    fid = str(fmt.get("format_id") or "").lower()
+    return "watermark" in note or "watermarked" in fid or "wm" == fid
+
+
+def build_quality_options(info: Dict[str, Any], tiktok_mode: bool = False) -> Dict[str, List[Dict[str, Any]]]:
+    raw_formats = info.get("formats") or []
     duration = info.get("duration") or 0
+
+    # For TikTok: filter out watermarked streams whenever clean streams exist
+    formats = raw_formats
+    if tiktok_mode:
+        clean_only = [f for f in raw_formats if not _is_watermarked(f)]
+        if clean_only:
+            formats = clean_only
 
     best_audio_bytes = 0
     best_audio_abr = 128
@@ -384,19 +560,22 @@ def build_quality_options(info: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]
             fsize = int((tbr * 1000 / 8) * duration)
         total_est = fsize + (0 if has_audio else best_audio_bytes)
 
-        score = (1 if has_audio and bucket_h <= 720 else 0, 1 if ext == "mp4" else 0, fps, tbr)
+        no_wm_bonus = 0 if _is_watermarked(f) else 1
+        score = (no_wm_bonus, 1 if has_audio and bucket_h <= 720 else 0, 1 if ext == "mp4" else 0, fps, tbr)
         existing = buckets.get(bucket_h)
         if not existing or score > existing["_score"]:
             label_map = {
-                2160: ("4K UHD", "2160p"),
-                1440: ("2K QHD", "1440p"),
+                2160: ("4K Ultra HD", "4K 2160p"),
+                1440: ("2K Quad HD", "2K 1440p"),
                 1080: ("Full HD", "1080p"),
-                720: ("HD", "720p"),
-                480: ("SD", "480p"),
-                360: ("Mobile", "360p"),
+                720: ("HD Ready", "720p"),
+                480: ("Standard", "480p"),
+                360: ("Mobile Fast", "360p"),
                 240: ("Data Saver", "240p"),
             }
-            tag, res_label = label_map.get(bucket_h, (f"{bucket_h}p", f"{bucket_h}p"))
+            tag, res_label = label_map.get(bucket_h, (f"{bucket_h}p HD", f"{bucket_h}p"))
+            if tiktok_mode:
+                tag = "No Watermark"
             buckets[bucket_h] = {
                 "id": f"v_{bucket_h}",
                 "mode": "video",
@@ -406,8 +585,7 @@ def build_quality_options(info: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]
                 "ext": "MP4",
                 "fps": fps if fps >= 50 else None,
                 "size_bytes": total_est if total_est > 0 else None,
-                "size_text": format_bytes(total_est) or "Auto size",
-                "needs_merge": not has_audio,
+                "size_text": format_bytes(total_est) or "Best size",
                 "recommended": False,
                 "_score": score,
             }
@@ -425,31 +603,34 @@ def build_quality_options(info: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]
             {
                 "id": "v_best",
                 "mode": "video",
-                "height": info.get("height") or 1080,
-                "label": f"{info.get('height')}p" if info.get("height") else "Best HD",
-                "badge": "Original Quality",
+                "height": info.get("height") or 2160,
+                "label": f"{info.get('height')}p" if info.get("height") else "Max HD",
+                "badge": "No Watermark" if tiktok_mode else "Original HD",
                 "ext": "MP4",
                 "fps": int(round(info.get("fps") or 0)) or None,
                 "size_bytes": est_size,
-                "size_text": format_bytes(est_size) or "Auto size",
-                "needs_merge": False,
+                "size_text": format_bytes(est_size) or "Best size",
                 "recommended": True,
             }
         )
     else:
+        # Mark highest quality (4K / 1080p) as recommended
         rec_set = False
-        for opt in video_options:
-            if opt["height"] == 1080:
-                opt["recommended"] = True
-                rec_set = True
+        for target_h in (2160, 1080):
+            for opt in video_options:
+                if opt["height"] == target_h:
+                    opt["recommended"] = True
+                    rec_set = True
+                    break
+            if rec_set:
                 break
         if not rec_set:
             video_options[0]["recommended"] = True
 
     def est_audio(kbps: int) -> str:
         if duration and duration > 0:
-            return format_bytes(int((kbps * 1000 / 8) * duration)) or "Auto size"
-        return "Auto size"
+            return format_bytes(int((kbps * 1000 / 8) * duration)) or "Best size"
+        return "Best size"
 
     audio_options = [
         {
@@ -467,7 +648,7 @@ def build_quality_options(info: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]
             "mode": "audio",
             "bitrate": 192,
             "label": "192 kbps",
-            "badge": "High MP3",
+            "badge": "Crystal MP3",
             "ext": "MP3",
             "size_text": est_audio(192),
             "recommended": False,
@@ -497,6 +678,14 @@ def build_quality_options(info: Dict[str, Any]) -> Dict[str, List[Dict[str, Any]
     return {"video": video_options, "audio": audio_options}
 
 
+def compute_rating_summary() -> Dict[str, Any]:
+    items = VAULT_STATE.get("feedbacks") or []
+    if not items:
+        return {"average": 4.9, "count": 0}
+    total = sum(int(i.get("rating", 5)) for i in items)
+    return {"average": round(total / len(items), 1), "count": len(items)}
+
+
 # ---------------------------------------------------------------------------
 # Request Models
 # ---------------------------------------------------------------------------
@@ -512,52 +701,103 @@ class DownloadRequest(BaseModel):
     ext: Optional[str] = Field("mp4", pattern="^(mp4|mp3|m4a)$")
 
 
+class FeedbackRequest(BaseModel):
+    name: str = Field("Guest", max_length=60)
+    rating: int = Field(..., ge=1, le=5)
+    category: str = Field("General", max_length=40)
+    message: str = Field(..., min_length=3, max_length=800)
+
+
+class AdminLoginRequest(BaseModel):
+    password: str = Field(..., min_length=4, max_length=128)
+
+
+class DonationMethod(BaseModel):
+    id: str = Field(..., min_length=1, max_length=40)
+    label: str = Field(..., min_length=1, max_length=60)
+    number: str = Field(..., min_length=1, max_length=80)
+    note: str = Field("", max_length=80)
+    color: str = Field("#E2136E", max_length=24)
+
+
+class AdminSettingsUpdate(BaseModel):
+    brand_suffix: Optional[str] = Field(None, min_length=1, max_length=50)
+    show_donation: Optional[bool] = None
+    donation_title: Optional[str] = Field(None, max_length=180)
+    donation_message: Optional[str] = Field(None, max_length=1000)
+    donation_methods: Optional[List[DonationMethod]] = None
+    show_feedback: Optional[bool] = None
+    show_coming_soon: Optional[bool] = None
+    announcement_text: Optional[str] = Field(None, max_length=240)
+    ga_measurement_id: Optional[str] = Field(None, max_length=40)
+
+
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(..., min_length=4, max_length=128)
+    new_password: str = Field(..., min_length=6, max_length=128)
+
+
 # ---------------------------------------------------------------------------
-# Endpoints
+# Public Endpoints (Zero Technical/Server Details Exposed)
 # ---------------------------------------------------------------------------
 @app.get("/")
-async def root():
-    return {
-        "service": "Samiul Downloader API",
-        "creator": "Samiul Fahim · ATS 25 Media & Marketing",
-        "security": "zero-log · token-gated · auto-purge",
-        "status": "online",
-    }
-
-
 @app.get("/api/health")
-@app.get("/api/config")
 async def health():
+    # Minimal response — exposes zero stack, version, or server internals publicly
+    return {"status": "ok"}
+
+
+@app.get("/api/public-config")
+async def get_public_config():
+    s = VAULT_STATE["settings"]
     return {
-        "status": "ok",
-        "service": "samiul-downloader",
-        "version": "2.0.0",
-        "ytdlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
-        "ffmpeg_ready": bool(FFMPEG_LOCATION),
-        "cookies_configured": bool(COOKIES_FILE),
-        "security": {
-            "zero_logs": True,
-            "token_gated_files": True,
-            "auto_purge_minutes": int(JOB_TTL_SECONDS / 60),
-        },
-        "uptime_seconds": int(time.time() - APP_START_TIME),
-        "active_jobs": sum(
-            1 for j in JOBS.values() if j.get("status") in ("queued", "downloading", "merging")
-        ),
+        "show_donation": s.get("show_donation", True),
+        "donation_title": s.get("donation_title", ""),
+        "donation_message": s.get("donation_message", ""),
+        "donation_methods": s.get("donation_methods", []),
+        "show_feedback": s.get("show_feedback", True),
+        "show_coming_soon": s.get("show_coming_soon", True),
+        "announcement_text": s.get("announcement_text", ""),
+        "ga_measurement_id": s.get("ga_measurement_id", ""),
+        "rating_summary": compute_rating_summary(),
     }
+
+
+@app.post("/api/feedback")
+async def submit_feedback(payload: FeedbackRequest, request: Request):
+    check_rate_limit(request, bucket="feedback", limit=5, window_sec=120)
+    clean_name = re.sub(r"[<>]+", "", payload.name.strip())[:60] or "Guest"
+    clean_cat = re.sub(r"[<>]+", "", payload.category.strip())[:40] or "General"
+    clean_msg = re.sub(r"[<>]+", "", payload.message.strip())[:800]
+    if len(clean_msg) < 3:
+        raise HTTPException(status_code=400, detail="Please write a short feedback message.")
+
+    entry = {
+        "id": uuid.uuid4().hex[:12],
+        "name": clean_name,
+        "rating": int(payload.rating),
+        "category": clean_cat,
+        "message": clean_msg,
+        "created_at": int(time.time()),
+    }
+    VAULT_STATE.setdefault("feedbacks", []).insert(0, entry)
+    VAULT_STATE["feedbacks"] = VAULT_STATE["feedbacks"][:200]
+    save_vault_state(VAULT_STATE)
+    return {"ok": True, "rating_summary": compute_rating_summary()}
 
 
 @app.post("/api/analyze")
 async def analyze_media(payload: AnalyzeRequest, request: Request):
     check_rate_limit(request, bucket="analyze", limit=30, window_sec=60)
     url = validate_public_url(payload.url)
+    tiktok = is_tiktok_url(url)
 
     try:
         info = await asyncio.to_thread(extract_with_resilience, url)
     except Exception as exc:
-        raise HTTPException(status_code=422, detail=friendly_ytdlp_error(exc))
+        raise HTTPException(status_code=422, detail=friendly_media_error(exc))
 
-    qualities = build_quality_options(info)
+    qualities = build_quality_options(info, tiktok_mode=tiktok)
     thumbnail = info.get("thumbnail")
     if not thumbnail and info.get("thumbnails"):
         thumbnail = info["thumbnails"][-1].get("url")
@@ -581,9 +821,10 @@ async def analyze_media(payload: AnalyzeRequest, request: Request):
     nice_platform = platform_map.get(str(raw_platform).lower(), raw_platform)
 
     return {
-        "title": info.get("title") or "Untitled Media",
+        "title": info.get("title") or "Untitled Video",
         "uploader": info.get("uploader") or info.get("channel") or nice_platform or "Creator",
         "platform": nice_platform,
+        "no_watermark": tiktok,
         "thumbnail": thumbnail,
         "duration": duration,
         "duration_string": format_duration(duration) or info.get("duration_string") or "",
@@ -597,6 +838,8 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
     job = JOBS[job_id]
     job_dir = TEMP_ROOT / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
+    tiktok = is_tiktok_url(url)
+    brand_suffix = (VAULT_STATE["settings"].get("brand_suffix") or "Samiul Downloader").strip()
 
     def progress_hook(d: Dict[str, Any]):
         status = d.get("status")
@@ -608,15 +851,15 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
             speed = d.get("speed")
             eta = d.get("eta")
             job["status"] = "downloading"
-            job["stage"] = "Downloading encrypted stream..."
+            job["stage"] = "Preparing ultra-HD stream..."
             job["progress"] = (
-                min(92.0, round(pct * 0.92, 1)) if total else min(80.0, job.get("progress", 5.0) + 2.0)
+                min(92.0, round(pct * 0.92, 1)) if total else min(82.0, job.get("progress", 6.0) + 2.0)
             )
             job["speed_text"] = f"{format_bytes(speed)}/s" if speed else None
             job["eta_seconds"] = int(eta) if eta is not None else None
         elif status == "finished":
             job["status"] = "merging"
-            job["stage"] = "Lossless FFmpeg packaging..."
+            job["stage"] = "Finalizing crisp studio quality..."
             job["progress"] = 95.0
             job["speed_text"] = None
             job["eta_seconds"] = 0
@@ -625,8 +868,8 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
         job["updated_at"] = time.time()
         if d.get("status") == "started":
             job["status"] = "merging"
-            job["stage"] = "Finalizing studio container..."
-            job["progress"] = 96.0
+            job["stage"] = "Polishing your media file..."
+            job["progress"] = 97.0
         elif d.get("status") == "finished":
             job["progress"] = 99.0
 
@@ -634,7 +877,6 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
     last_exc: Optional[Exception] = None
 
     for use_fallback in attempts:
-        # Clean partial files between retries
         for leftover in job_dir.iterdir():
             try:
                 leftover.unlink()
@@ -642,9 +884,7 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
                 pass
 
         opts = base_ydl_opts(yt_client_fallback=use_fallback)
-        opts["outtmpl"] = str(job_dir / "%(title).95B.%(ext)s")
-        opts["restrictfilenames"] = False
-        opts["windowsfilenames"] = True
+        opts["outtmpl"] = str(job_dir / "media_%(id)s.%(ext)s")
         opts["max_filesize"] = MAX_FILESIZE_MB * 1024 * 1024
         opts["progress_hooks"] = [progress_hook]
         opts["postprocessor_hooks"] = [postprocessor_hook]
@@ -664,7 +904,14 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
                 ]
         else:
             h = req.height
-            if h:
+            if tiktok:
+                # Strictly prioritize clean non-watermarked HD TikTok streams
+                opts["format"] = (
+                    "best[format_note!*=watermark][ext=mp4]/"
+                    "best[format_note!*=watermark]/"
+                    "bestvideo+bestaudio/best"
+                )
+            elif h:
                 opts["format"] = (
                     f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
                     f"bestvideo[height<={h}]+bestaudio/"
@@ -676,8 +923,8 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
 
         try:
             job["status"] = "downloading"
-            job["stage"] = "Connecting to source platform..."
-            job["progress"] = 6.0
+            job["stage"] = "Connecting securely..."
+            job["progress"] = 8.0
             job["updated_at"] = time.time()
 
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -694,12 +941,17 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
                 raise RuntimeError("Output file was not produced.")
 
             final_file = max(produced_files, key=lambda p: p.stat().st_size)
-            clean_title = sanitize_filename(info.get("title") or final_file.stem)
-            download_name = f"{clean_title}{final_file.suffix}"
+            original_title = sanitize_filename(info.get("title") or "Video")
+            # Default branded rename: Original Title (Samiul Downloader).ext
+            download_name = (
+                f"{original_title} ({brand_suffix}){final_file.suffix}"
+                if brand_suffix
+                else f"{original_title}{final_file.suffix}"
+            )
             token = job["token"]
 
             job["status"] = "ready"
-            job["stage"] = "Ready — secured with one-time session token!"
+            job["stage"] = "Ready! Saving to your device..."
             job["progress"] = 100.0
             job["file_path"] = str(final_file)
             job["filename"] = download_name
@@ -714,8 +966,8 @@ def _run_download_job(job_id: str, url: str, req: DownloadRequest):
 
     shutil.rmtree(job_dir, ignore_errors=True)
     job["status"] = "error"
-    job["stage"] = "Failed"
-    job["error"] = friendly_ytdlp_error(last_exc or RuntimeError("Download failed."))
+    job["stage"] = "Unable to complete"
+    job["error"] = friendly_media_error(last_exc or RuntimeError("Download failed."))
     job["updated_at"] = time.time()
 
 
@@ -726,7 +978,7 @@ async def _queued_worker(job_id: str, url: str, req: DownloadRequest):
 
 @app.post("/api/download")
 async def start_download(payload: DownloadRequest, request: Request):
-    check_rate_limit(request, bucket="download", limit=12, window_sec=60)
+    check_rate_limit(request, bucket="download", limit=15, window_sec=60)
     url = validate_public_url(payload.url)
     job_id = uuid.uuid4().hex[:16]
     job_token = secrets.token_urlsafe(24)
@@ -736,8 +988,8 @@ async def start_download(payload: DownloadRequest, request: Request):
         "job_id": job_id,
         "token": job_token,
         "status": "queued",
-        "stage": "Queued on secure engine...",
-        "progress": 3.0,
+        "stage": "Starting fast download...",
+        "progress": 4.0,
         "speed_text": None,
         "eta_seconds": None,
         "filename": None,
@@ -761,9 +1013,8 @@ async def get_job_status(
 ):
     job = JOBS.get(job_id)
     if not job:
-        raise HTTPException(status_code=404, detail="Download session expired or not found.")
-    header_token = request.headers.get("x-job-token")
-    verify_job_token(job, token or header_token)
+        raise HTTPException(status_code=404, detail="Download session expired.")
+    verify_job_token(job, token or request.headers.get("x-job-token"))
     return {
         "job_id": job["job_id"],
         "status": job["status"],
@@ -786,18 +1037,17 @@ async def download_file(
 ):
     job = JOBS.get(job_id)
     if not job or job.get("status") != "ready":
-        raise HTTPException(status_code=404, detail="File is not ready or has expired.")
-    header_token = request.headers.get("x-job-token")
-    verify_job_token(job, token or header_token)
+        raise HTTPException(status_code=404, detail="File expired or not ready.")
+    verify_job_token(job, token or request.headers.get("x-job-token"))
 
     file_path = Path(job.get("file_path") or "")
     if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="File expired from temporary storage.")
+        raise HTTPException(status_code=404, detail="File expired.")
 
     filename = job.get("filename") or file_path.name
     ascii_fallback = re.sub(r"[^\x20-\x7E]+", "_", filename).replace('"', "")
     if not ascii_fallback.strip("_"):
-        ascii_fallback = f"samiul-media{file_path.suffix}"
+        ascii_fallback = f"Samiul_Downloader{file_path.suffix}"
     encoded_utf8 = quote(filename)
 
     headers = {
@@ -805,3 +1055,80 @@ async def download_file(
         "Cache-Control": "no-store, no-cache, private",
     }
     return FileResponse(path=str(file_path), media_type="application/octet-stream", headers=headers)
+
+
+# ---------------------------------------------------------------------------
+# Hidden Encrypted Admin Vault Endpoints (/api/vault/*)
+# ---------------------------------------------------------------------------
+@app.post("/api/vault/login")
+async def vault_login(payload: AdminLoginRequest, request: Request):
+    check_rate_limit(request, bucket="vault_login", limit=5, window_sec=300)
+    if not verify_password(payload.password, VAULT_STATE["admin_auth"]):
+        raise HTTPException(status_code=401, detail="Invalid password.")
+    return {"token": create_admin_token(), "expires_in": ADMIN_SESSION_TTL}
+
+
+@app.get("/api/vault/overview")
+async def vault_overview(authorization: Optional[str] = Header(default=None)):
+    verify_admin_token(authorization)
+    return {
+        "settings": VAULT_STATE["settings"],
+        "feedbacks": VAULT_STATE.get("feedbacks", []),
+        "rating_summary": compute_rating_summary(),
+        "diagnostics": {
+            "status": "online",
+            "ytdlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
+            "ffmpeg_ready": bool(FFMPEG_LOCATION),
+            "cookies_configured": bool(COOKIES_FILE),
+            "uptime_seconds": int(time.time() - APP_START_TIME),
+            "active_jobs": sum(
+                1 for j in JOBS.values() if j.get("status") in ("queued", "downloading", "merging")
+            ),
+            "encrypted_store": True,
+        },
+    }
+
+
+@app.put("/api/vault/settings")
+async def vault_update_settings(
+    payload: AdminSettingsUpdate,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin_token(authorization)
+    s = VAULT_STATE["settings"]
+    data = payload.model_dump(exclude_none=True)
+    if "donation_methods" in data:
+        data["donation_methods"] = [
+            m if isinstance(m, dict) else m.model_dump() for m in data["donation_methods"]
+        ]
+    s.update(data)
+    save_vault_state(VAULT_STATE)
+    return {"ok": True, "settings": s}
+
+
+@app.delete("/api/vault/feedback/{feedback_id}")
+async def vault_delete_feedback(
+    feedback_id: str,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin_token(authorization)
+    before = len(VAULT_STATE.get("feedbacks", []))
+    VAULT_STATE["feedbacks"] = [
+        f for f in VAULT_STATE.get("feedbacks", []) if f.get("id") != feedback_id
+    ]
+    if len(VAULT_STATE["feedbacks"]) != before:
+        save_vault_state(VAULT_STATE)
+    return {"ok": True, "rating_summary": compute_rating_summary()}
+
+
+@app.post("/api/vault/password")
+async def vault_change_password(
+    payload: PasswordChangeRequest,
+    authorization: Optional[str] = Header(default=None),
+):
+    verify_admin_token(authorization)
+    if not verify_password(payload.current_password, VAULT_STATE["admin_auth"]):
+        raise HTTPException(status_code=400, detail="Current password is incorrect.")
+    VAULT_STATE["admin_auth"] = hash_password(payload.new_password)
+    save_vault_state(VAULT_STATE)
+    return {"ok": True, "token": create_admin_token()}
