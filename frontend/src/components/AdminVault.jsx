@@ -1,0 +1,699 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  ArrowLeft,
+  Check,
+  Eye,
+  EyeOff,
+  HeartHandshake,
+  KeyRound,
+  Lock,
+  LogOut,
+  MessageSquare,
+  Plus,
+  RefreshCw,
+  Save,
+  Server,
+  ShieldCheck,
+  Sliders,
+  Star,
+  Trash2,
+} from 'lucide-react';
+import { setApiBaseUrl } from '../config';
+
+const ADMIN_TOKEN_KEY = 'samiul_vault_session_v3';
+
+export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, onClose }) {
+  const [token, setToken] = useState(() => {
+    try {
+      return sessionStorage.getItem(ADMIN_TOKEN_KEY) || '';
+    } catch {
+      return '';
+    }
+  });
+  const [password, setPassword] = useState('');
+  const [showPwd, setShowPwd] = useState(false);
+  const [authError, setAuthError] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const [tab, setTab] = useState('donations'); // donations | feedback | site | security
+  const [settings, setSettings] = useState(null);
+  const [feedbacks, setFeedbacks] = useState([]);
+  const [ratingSummary, setRatingSummary] = useState({ average: 4.9, count: 0 });
+  const [diagnostics, setDiagnostics] = useState(null);
+  const [toast, setToast] = useState('');
+
+  // New donation method quick-add state
+  const [newLabel, setNewLabel] = useState('');
+  const [newNumber, setNewNumber] = useState('');
+  const [newNote, setNewNote] = useState('Send Money');
+  const [newColor, setNewColor] = useState('#E2136E');
+
+  // Password change & backend URL state
+  const [curPwd, setCurPwd] = useState('');
+  const [nextPwd, setNextPwd] = useState('');
+  const [endpointInput, setEndpointInput] = useState(apiBase);
+
+  const showToast = (msg) => {
+    setToast(msg);
+    setTimeout(() => setToast(''), 3200);
+  };
+
+  const fetchOverview = useCallback(
+    async (activeToken) => {
+      if (!activeToken) return;
+      setLoading(true);
+      setAuthError('');
+      try {
+        const res = await fetch(`${apiBase}/api/vault/overview`, {
+          headers: { Authorization: `Bearer ${activeToken}` },
+        });
+        if (res.status === 401) {
+          sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+          setToken('');
+          setAuthError('Session expired. Please sign in again.');
+          return;
+        }
+        if (!res.ok) throw new Error('Unable to load admin data.');
+        const data = await res.json();
+        setSettings(data.settings);
+        setFeedbacks(data.feedbacks || []);
+        setRatingSummary(data.rating_summary || { average: 4.9, count: 0 });
+        setDiagnostics(data.diagnostics || null);
+      } catch (err) {
+        setAuthError(err.message || 'Cannot connect to backend server.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [apiBase]
+  );
+
+  useEffect(() => {
+    if (token) fetchOverview(token);
+  }, [token, fetchOverview]);
+
+  const handleLogin = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    setLoading(true);
+    try {
+      const res = await fetch(`${apiBase}/api/vault/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Invalid password.');
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, data.token);
+      setToken(data.token);
+      setPassword('');
+    } catch (err) {
+      setAuthError(err.message || 'Login failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+    setToken('');
+    setSettings(null);
+  };
+
+  const saveSettings = async (nextSettings) => {
+    const payload = nextSettings || settings;
+    if (!payload) return;
+    setLoading(true);
+    try {
+      const res = await fetch(`${apiBase}/api/vault/settings`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (!res.ok) throw new Error('Failed to save settings.');
+      const data = await res.json();
+      setSettings(data.settings);
+      onConfigRefresh?.();
+      showToast('Changes saved & encrypted!');
+    } catch (err) {
+      setAuthError(err.message || 'Save failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const addDonationMethod = () => {
+    if (!newLabel.trim() || !newNumber.trim()) return;
+    const item = {
+      id: `pay_${Date.now().toString(36)}`,
+      label: newLabel.trim(),
+      number: newNumber.trim(),
+      note: newNote.trim() || 'Send Money',
+      color: newColor || '#E2136E',
+    };
+    const updated = {
+      ...settings,
+      donation_methods: [...(settings.donation_methods || []), item],
+    };
+    setSettings(updated);
+    setNewLabel('');
+    setNewNumber('');
+    saveSettings(updated);
+  };
+
+  const removeDonationMethod = (id) => {
+    const updated = {
+      ...settings,
+      donation_methods: (settings.donation_methods || []).filter((m) => m.id !== id),
+    };
+    setSettings(updated);
+    saveSettings(updated);
+  };
+
+  const updateMethodField = (id, field, value) => {
+    setSettings((prev) => ({
+      ...prev,
+      donation_methods: (prev.donation_methods || []).map((m) =>
+        m.id === id ? { ...m, [field]: value } : m
+      ),
+    }));
+  };
+
+  const deleteFeedback = async (id) => {
+    try {
+      const res = await fetch(`${apiBase}/api/vault/feedback/${id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setFeedbacks((prev) => prev.filter((f) => f.id !== id));
+        if (data.rating_summary) setRatingSummary(data.rating_summary);
+        onConfigRefresh?.();
+        showToast('Feedback removed.');
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleChangePassword = async (e) => {
+    e.preventDefault();
+    setAuthError('');
+    try {
+      const res = await fetch(`${apiBase}/api/vault/password`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ current_password: curPwd, new_password: nextPwd }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || 'Password update failed.');
+      sessionStorage.setItem(ADMIN_TOKEN_KEY, data.token);
+      setToken(data.token);
+      setCurPwd('');
+      setNextPwd('');
+      showToast('Admin password updated & re-encrypted!');
+    } catch (err) {
+      setAuthError(err.message);
+    }
+  };
+
+  const handleSaveEndpoint = (e) => {
+    e.preventDefault();
+    const cleaned = setApiBaseUrl(endpointInput);
+    onApiBaseChange(cleaned);
+    showToast('Backend URL saved!');
+  };
+
+  // ---------------- Login Gate ----------------
+  if (!token) {
+    return (
+      <div className="vault-overlay">
+        <div className="vault-login-card">
+          <button type="button" className="vault-back-btn" onClick={onClose}>
+            <ArrowLeft size={16} />
+            <span>Back to Site</span>
+          </button>
+
+          <div className="vault-lock-icon">
+            <Lock size={26} />
+          </div>
+          <h1 className="vault-title">Samiul Control Vault</h1>
+          <p className="vault-sub">
+            Encrypted owner console. Protected by PBKDF2-SHA256 &amp; brute-force rate limiting.
+          </p>
+
+          <form onSubmit={handleLogin} className="vault-form">
+            <div className="vault-input-wrap">
+              <KeyRound size={17} />
+              <input
+                type={showPwd ? 'text' : 'password'}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder="Enter admin password..."
+                required
+                autoFocus
+              />
+              <button
+                type="button"
+                className="vault-eye"
+                onClick={() => setShowPwd((v) => !v)}
+                aria-label="Toggle password visibility"
+              >
+                {showPwd ? <EyeOff size={16} /> : <Eye size={16} />}
+              </button>
+            </div>
+
+            {authError && <div className="vault-error">{authError}</div>}
+
+            <button type="submit" className="vault-primary-btn" disabled={loading || !password}>
+              <ShieldCheck size={17} />
+              <span>{loading ? 'Verifying...' : 'Unlock Control Center'}</span>
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  // ---------------- Authenticated Control Dashboard ----------------
+  return (
+    <div className="vault-overlay">
+      <div className="vault-shell">
+        <div className="vault-topbar">
+          <div className="vault-topbar-left">
+            <button type="button" className="vault-ghost-btn" onClick={onClose}>
+              <ArrowLeft size={16} />
+              <span>Live Site</span>
+            </button>
+            <div>
+              <h1 className="vault-dash-title">Samiul Control Center</h1>
+              <span className="vault-enc-badge">
+                <ShieldCheck size={13} /> Encrypted Vault Active
+              </span>
+            </div>
+          </div>
+
+          <div className="vault-topbar-right">
+            <button
+              type="button"
+              className="vault-ghost-btn"
+              onClick={() => fetchOverview(token)}
+            >
+              <RefreshCw size={15} />
+              <span>Refresh</span>
+            </button>
+            <button type="button" className="vault-danger-btn" onClick={handleLogout}>
+              <LogOut size={15} />
+              <span>Lock</span>
+            </button>
+          </div>
+        </div>
+
+        {toast && (
+          <div className="vault-toast">
+            <Check size={16} />
+            <span>{toast}</span>
+          </div>
+        )}
+        {authError && <div className="vault-error">{authError}</div>}
+
+        <div className="vault-tabs">
+          <button
+            type="button"
+            className={`vault-tab ${tab === 'donations' ? 'active' : ''}`}
+            onClick={() => setTab('donations')}
+          >
+            <HeartHandshake size={16} />
+            <span>Donations &amp; Numbers</span>
+          </button>
+          <button
+            type="button"
+            className={`vault-tab ${tab === 'feedback' ? 'active' : ''}`}
+            onClick={() => setTab('feedback')}
+          >
+            <MessageSquare size={16} />
+            <span>Feedback ({feedbacks.length})</span>
+          </button>
+          <button
+            type="button"
+            className={`vault-tab ${tab === 'site' ? 'active' : ''}`}
+            onClick={() => setTab('site')}
+          >
+            <Sliders size={16} />
+            <span>Site, Branding &amp; GA4</span>
+          </button>
+          <button
+            type="button"
+            className={`vault-tab ${tab === 'security' ? 'active' : ''}`}
+            onClick={() => setTab('security')}
+          >
+            <Activity size={16} />
+            <span>Security &amp; Engine</span>
+          </button>
+        </div>
+
+        {settings && tab === 'donations' && (
+          <div className="vault-card">
+            <div className="vault-row-between">
+              <div>
+                <h2>Donation Section Visibility</h2>
+                <p>Instantly show or hide the Bengali Support/Donation card on the homepage.</p>
+              </div>
+              <label className="vault-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.show_donation)}
+                  onChange={(e) => {
+                    const updated = { ...settings, show_donation: e.target.checked };
+                    setSettings(updated);
+                    saveSettings(updated);
+                  }}
+                />
+                <span>{settings.show_donation ? 'Visible' : 'Hidden'}</span>
+              </label>
+            </div>
+
+            <div className="vault-field">
+              <label>Donation Headline (Bangla / English)</label>
+              <input
+                type="text"
+                value={settings.donation_title || ''}
+                onChange={(e) => setSettings({ ...settings, donation_title: e.target.value })}
+              />
+            </div>
+
+            <div className="vault-field">
+              <label>Motivational Message (Why users should support you)</label>
+              <textarea
+                rows={3}
+                value={settings.donation_message || ''}
+                onChange={(e) => setSettings({ ...settings, donation_message: e.target.value })}
+              />
+            </div>
+
+            <h3 style={{ marginTop: 22, marginBottom: 12 }}>Active Payment Numbers</h3>
+            <div className="vault-methods-list">
+              {(settings.donation_methods || []).map((m) => (
+                <div key={m.id} className="vault-method-row">
+                  <input
+                    type="color"
+                    value={m.color || '#E2136E'}
+                    onChange={(e) => updateMethodField(m.id, 'color', e.target.value)}
+                    className="vault-color"
+                    title="Brand color"
+                  />
+                  <input
+                    type="text"
+                    value={m.label}
+                    onChange={(e) => updateMethodField(m.id, 'label', e.target.value)}
+                    placeholder="bKash (Personal)"
+                  />
+                  <input
+                    type="text"
+                    value={m.number}
+                    onChange={(e) => updateMethodField(m.id, 'number', e.target.value)}
+                    placeholder="017XX-XXXXXX"
+                  />
+                  <input
+                    type="text"
+                    value={m.note || ''}
+                    onChange={(e) => updateMethodField(m.id, 'note', e.target.value)}
+                    placeholder="Send Money"
+                  />
+                  <button
+                    type="button"
+                    className="vault-icon-del"
+                    onClick={() => removeDonationMethod(m.id)}
+                    title="Remove number"
+                  >
+                    <Trash2 size={16} />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="vault-add-row">
+              <input
+                type="color"
+                value={newColor}
+                onChange={(e) => setNewColor(e.target.value)}
+                className="vault-color"
+              />
+              <input
+                type="text"
+                value={newLabel}
+                onChange={(e) => setNewLabel(e.target.value)}
+                placeholder="Method (e.g. bKash / Upay)"
+              />
+              <input
+                type="text"
+                value={newNumber}
+                onChange={(e) => setNewNumber(e.target.value)}
+                placeholder="Number / Link"
+              />
+              <input
+                type="text"
+                value={newNote}
+                onChange={(e) => setNewNote(e.target.value)}
+                placeholder="Note (Send Money)"
+              />
+              <button type="button" className="vault-add-btn" onClick={addDonationMethod}>
+                <Plus size={16} />
+                <span>Add</span>
+              </button>
+            </div>
+
+            <div style={{ marginTop: 20, display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="vault-primary-btn"
+                onClick={() => saveSettings(settings)}
+                disabled={loading}
+              >
+                <Save size={16} />
+                <span>Save All Donation Settings</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {settings && tab === 'feedback' && (
+          <div className="vault-card">
+            <div className="vault-row-between">
+              <div>
+                <h2>
+                  User Ratings &amp; Suggestions ({ratingSummary.average} ★ · {ratingSummary.count}{' '}
+                  reviews)
+                </h2>
+                <p>See what users want improved and remove spam in 1 click.</p>
+              </div>
+              <label className="vault-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.show_feedback)}
+                  onChange={(e) => {
+                    const updated = { ...settings, show_feedback: e.target.checked };
+                    setSettings(updated);
+                    saveSettings(updated);
+                  }}
+                />
+                <span>{settings.show_feedback ? 'Form Active' : 'Hidden'}</span>
+              </label>
+            </div>
+
+            {feedbacks.length === 0 ? (
+              <div className="vault-empty">No user feedback submitted yet.</div>
+            ) : (
+              <div className="vault-fb-list">
+                {feedbacks.map((fb) => (
+                  <div key={fb.id} className="vault-fb-item">
+                    <div>
+                      <div className="vault-fb-head">
+                        <strong>{fb.name}</strong>
+                        <span className="vault-fb-stars">
+                          <Star size={13} fill="#FFAD49" color="#FFAD49" /> {fb.rating}/5
+                        </span>
+                        <span className="vault-fb-cat">{fb.category}</span>
+                      </div>
+                      <p className="vault-fb-msg">{fb.message}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="vault-icon-del"
+                      onClick={() => deleteFeedback(fb.id)}
+                      title="Delete feedback"
+                    >
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {settings && tab === 'site' && (
+          <div className="vault-card">
+            <h2>Branding, Google Analytics &amp; Modules</h2>
+
+            <div className="vault-field">
+              <label>Downloaded Filename Branding (shown in brackets after original title)</label>
+              <input
+                type="text"
+                value={settings.brand_suffix || ''}
+                onChange={(e) => setSettings({ ...settings, brand_suffix: e.target.value })}
+                placeholder="Samiul Downloader"
+              />
+              <small>
+                Preview: <code>My Video Title ({settings.brand_suffix || 'Samiul Downloader'}).mp4</code>
+              </small>
+            </div>
+
+            <div className="vault-field">
+              <label>Google Analytics 4 (GA4) Measurement ID</label>
+              <input
+                type="text"
+                value={settings.ga_measurement_id || ''}
+                onChange={(e) => setSettings({ ...settings, ga_measurement_id: e.target.value })}
+                placeholder="G-XXXXXXXXXX (leave blank for zero analytics)"
+              />
+            </div>
+
+            <div className="vault-field">
+              <label>Top Announcement Ribbon (optional — leave blank to hide)</label>
+              <input
+                type="text"
+                value={settings.announcement_text || ''}
+                onChange={(e) => setSettings({ ...settings, announcement_text: e.target.value })}
+                placeholder="e.g. New 4K & TikTok No-Watermark Engine Live!"
+              />
+            </div>
+
+            <div className="vault-row-between" style={{ marginTop: 16 }}>
+              <div>
+                <strong>Coming Soon (Studio v2.0) Showcase</strong>
+                <p style={{ margin: 0, fontSize: '0.84rem' }}>
+                  Show or hide the dark cosmic v2.0 teaser banner.
+                </p>
+              </div>
+              <label className="vault-switch">
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings.show_coming_soon)}
+                  onChange={(e) => setSettings({ ...settings, show_coming_soon: e.target.checked })}
+                />
+                <span>{settings.show_coming_soon ? 'Visible' : 'Hidden'}</span>
+              </label>
+            </div>
+
+            <div style={{ marginTop: 22, display: 'flex', justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="vault-primary-btn"
+                onClick={() => saveSettings(settings)}
+                disabled={loading}
+              >
+                <Save size={16} />
+                <span>Save Site Settings</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {tab === 'security' && (
+          <div className="vault-grid-2">
+            <div className="vault-card">
+              <h2>Private Engine Diagnostics</h2>
+              <p style={{ marginTop: 0 }}>Hidden from public visitors — visible only to you.</p>
+              {diagnostics && (
+                <div className="vault-diag-list">
+                  <div>
+                    <span>Status</span>
+                    <strong style={{ color: '#4ade80' }}>ONLINE</strong>
+                  </div>
+                  <div>
+                    <span>Extractor Version</span>
+                    <strong>{diagnostics.ytdlp_version}</strong>
+                  </div>
+                  <div>
+                    <span>4K / MP3 Muxer</span>
+                    <strong>{diagnostics.ffmpeg_ready ? 'Ready' : 'Missing'}</strong>
+                  </div>
+                  <div>
+                    <span>Cookies Boost</span>
+                    <strong>{diagnostics.cookies_configured ? 'Active' : 'Standard'}</strong>
+                  </div>
+                  <div>
+                    <span>Active Downloads</span>
+                    <strong>{diagnostics.active_jobs}</strong>
+                  </div>
+                  <div>
+                    <span>Uptime</span>
+                    <strong>{Math.floor(diagnostics.uptime_seconds / 60)} min</strong>
+                  </div>
+                </div>
+              )}
+
+              <form onSubmit={handleSaveEndpoint} style={{ marginTop: 20 }}>
+                <div className="vault-field">
+                  <label>
+                    <Server size={13} /> Backend API Endpoint Override
+                  </label>
+                  <input
+                    type="url"
+                    value={endpointInput}
+                    onChange={(e) => setEndpointInput(e.target.value)}
+                    placeholder="https://samiul-downloader-api.onrender.com"
+                  />
+                </div>
+                <button type="submit" className="vault-ghost-btn">
+                  Save Endpoint
+                </button>
+              </form>
+            </div>
+
+            <div className="vault-card">
+              <h2>Change Admin Password</h2>
+              <p style={{ marginTop: 0 }}>
+                Update the temporary default password to your own private master password.
+              </p>
+              <form onSubmit={handleChangePassword}>
+                <div className="vault-field">
+                  <label>Current Password</label>
+                  <input
+                    type="password"
+                    value={curPwd}
+                    onChange={(e) => setCurPwd(e.target.value)}
+                    required
+                  />
+                </div>
+                <div className="vault-field">
+                  <label>New Strong Password (min 6 chars)</label>
+                  <input
+                    type="password"
+                    value={nextPwd}
+                    onChange={(e) => setNextPwd(e.target.value)}
+                    minLength={6}
+                    required
+                  />
+                </div>
+                <button type="submit" className="vault-primary-btn">
+                  <KeyRound size={16} />
+                  <span>Update Password</span>
+                </button>
+              </form>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
