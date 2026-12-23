@@ -24,7 +24,7 @@ from urllib.parse import quote, urlparse
 import yt_dlp
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -222,37 +222,10 @@ def default_vault_state() -> Dict[str, Any]:
         "admin_auth": hash_password(DEFAULT_ADMIN_PASSWORD),
         "settings": {
             "brand_suffix": "Samiul Downloader",
-            "show_donation": True,
-            "donation_title": "Support Free & Ad-Free 4K Downloads ❤️",
-            "donation_message": (
-                "এই ওয়েবসাইটটি সবার জন্য সম্পূর্ণ ফ্রি এবং বিজ্ঞাপনমুক্ত রাখতে প্রতি মাসে "
-                "হাই-স্পিড সার্ভার ও মেইনটেন্যান্স খরচ বহন করতে হয়। কোনো বিরক্তিকর অ্যাড ছাড়াই "
-                "যাতে আপনারা আজীবন 4K কোয়ালিটিতে ফ্রি ডাউনলোড করতে পারেন, আপনার সামান্য ভালোবাসা "
-                "ও সাপোর্ট আমাকে আরও নতুন ও দারুণ ফিচার বানাতে অনুপ্রাণিত করবে!"
-            ),
-            "donation_methods": [
-                {
-                    "id": "bkash",
-                    "label": "bKash (Personal)",
-                    "number": "01700-000000",
-                    "note": "Send Money",
-                    "color": "#E2136E",
-                },
-                {
-                    "id": "nagad",
-                    "label": "Nagad (Personal)",
-                    "number": "01800-000000",
-                    "note": "Send Money",
-                    "color": "#F6921E",
-                },
-                {
-                    "id": "rocket",
-                    "label": "Rocket (Personal)",
-                    "number": "01900-000000",
-                    "note": "Send Money",
-                    "color": "#8C3494",
-                },
-            ],
+            "show_donation": False,
+            "donation_title": "",
+            "donation_message": "",
+            "donation_methods": [],
             "show_feedback": True,
             "show_coming_soon": True,
             "announcement_text": "",
@@ -654,12 +627,21 @@ def _run_rapidapi_youtube_download(job_id: str, vid: str, req: Any) -> bool:
         raise RuntimeError(init_data.get("message") or "Could not prepare this YouTube quality.")
 
     remote_id = str(init_data["id"])
-    raw_title = init_data.get("title") or (YT_RAPID_CACHE.get(vid, {}).get("data") or {}).get("title") or "YouTube Video"
+    # Always prioritize exact analyzed video title passed from frontend or cached metadata!
+    info_obj = init_data.get("info") if isinstance(init_data.get("info"), dict) else {}
+    cached_title = (YT_RAPID_CACHE.get(vid, {}).get("data") or {}).get("title")
+    raw_title = (
+        (getattr(req, "title", None) or "").strip()
+        or cached_title
+        or info_obj.get("title")
+        or init_data.get("title")
+        or "YouTube Video"
+    )
     clean_title = sanitize_filename(raw_title)
 
-    # Poll remote mux progress cleanly (uses 0 CPU/RAM on Render!)
+    # Fast 0.6s poll for remote mux readiness — then stream directly to user (NO slow double-copy!)
     dl_url = None
-    for _ in range(75):
+    for _ in range(95):
         prog_req = urllib.request.Request(
             f"https://{RAPIDAPI_DL_HOST}/api/progress?id={quote(remote_id, safe='')}",
             headers={
@@ -669,37 +651,30 @@ def _run_rapidapi_youtube_download(job_id: str, vid: str, req: Any) -> bool:
             },
         )
         p = json.loads(urllib.request.urlopen(prog_req, timeout=20).read())
-        remote_prog = int(p.get("progress") or 0)  # 0 .. 1000
+        remote_prog = int(p.get("progress") or 0)
         job["updated_at"] = time.time()
-        job["progress"] = round(10.0 + min(1.0, remote_prog / 1000.0) * 52.0, 1)
-        job["stage"] = "Packaging crisp studio video & audio..." if remote_prog < 950 else "Streaming finalized file..."
+        job["progress"] = round(10.0 + min(1.0, remote_prog / 1000.0) * 84.0, 1)
+        job["stage"] = "Preparing high-speed stream..." if remote_prog < 950 else "Ready! Streaming to your device..."
 
         if p.get("download_url"):
             dl_url = p["download_url"]
             break
         if str(p.get("text") or "").lower() in ("error", "failed"):
             raise RuntimeError("Source conversion failed. Please try another resolution.")
-        time.sleep(1.2)
+        time.sleep(0.6)
 
     if not dl_url:
         raise RuntimeError("Timed out preparing high-resolution stream. Please try 1080p or 720p.")
 
-    final_file = job_dir / f"output{suffix}"
-    job["status"] = "merging"
-    job["stage"] = "Transferring ready-muxed studio file..."
-    _stream_url_to_file(dl_url, final_file, job, 64.0, 99.0)
-
-    if not final_file.is_file() or final_file.stat().st_size < 1024:
-        raise RuntimeError("Downloaded file was empty.")
-
     download_name = f"{clean_title} ({brand_suffix}){suffix}" if brand_suffix else f"{clean_title}{suffix}"
     job["status"] = "ready"
-    job["stage"] = "Transferring securely to your device..."
+    job["stage"] = "Streaming at full speed to your device..."
     job["progress"] = 100.0
-    job["file_path"] = str(final_file)
+    job["remote_stream_url"] = dl_url
+    job["file_path"] = None
     job["filename"] = download_name
-    job["filesize"] = final_file.stat().st_size
-    job["filesize_text"] = format_bytes(final_file.stat().st_size)
+    job["filesize"] = None
+    job["filesize_text"] = "Instant Stream"
     job["updated_at"] = time.time()
     record_download_stat("YouTube")
     return True
@@ -1269,6 +1244,7 @@ class DownloadRequest(BaseModel):
     bitrate: Optional[int] = Field(320, ge=0, le=320)
     ext: Optional[str] = Field("mp4", pattern="^(mp4|mp3|m4a)$")
     platform: Optional[str] = Field(None, max_length=40)
+    title: Optional[str] = Field(None, max_length=200)
 
 
 class FeedbackRequest(BaseModel):
@@ -1653,7 +1629,9 @@ def _run_download_job(job_id: str, raw_url: str, req: DownloadRequest):
                 raise RuntimeError("Output file was not produced.")
 
             final_file = max(produced_files, key=lambda p: p.stat().st_size)
-            original_title = sanitize_filename(info.get("title") or "Video")
+            original_title = sanitize_filename(
+                (getattr(req, "title", None) or "").strip() or info.get("title") or "Video"
+            )
             download_name = (
                 f"{original_title} ({brand_suffix}){final_file.suffix}"
                 if brand_suffix
@@ -1760,14 +1738,11 @@ async def download_file(
         raise HTTPException(status_code=404, detail="File expired or not ready.")
     verify_job_token(job, x_job_token)
 
-    file_path = Path(job.get("file_path") or "")
-    if not file_path.is_file():
-        raise HTTPException(status_code=404, detail="File expired.")
-
-    filename = job.get("filename") or file_path.name
+    filename = job.get("filename") or "Samiul_Downloader.mp4"
     ascii_fallback = re.sub(r"[^\x20-\x7E]+", "_", filename).replace('"', "")
     if not ascii_fallback.strip("_"):
-        ascii_fallback = f"Samiul_Downloader{file_path.suffix}"
+        ext_guess = Path(filename).suffix or ".mp4"
+        ascii_fallback = f"Samiul_Downloader{ext_guess}"
     encoded_utf8 = quote(filename)
 
     headers = {
@@ -1775,6 +1750,37 @@ async def download_file(
         "X-Filename": encoded_utf8,
         "Cache-Control": "no-store, no-cache, private",
     }
+
+    # Ultra-fast direct real-time streaming proxy (zero double-wait, zero Render disk bottleneck!)
+    remote_url = job.get("remote_stream_url")
+    if remote_url:
+        def iter_remote_chunks():
+            req_r = urllib.request.Request(
+                remote_url,
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+                    )
+                },
+            )
+            with urllib.request.urlopen(req_r, timeout=45) as resp:
+                while True:
+                    chunk = resp.read(262144)  # 256 KB ultra-fast chunks
+                    if not chunk:
+                        break
+                    yield chunk
+
+        return StreamingResponse(
+            iter_remote_chunks(),
+            media_type="application/octet-stream",
+            headers=headers,
+        )
+
+    file_path = Path(job.get("file_path") or "")
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="File expired.")
+
     return FileResponse(path=str(file_path), media_type="application/octet-stream", headers=headers)
 
 
