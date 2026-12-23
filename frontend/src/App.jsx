@@ -842,50 +842,119 @@ export default function App() {
                     )}
                   </div>
 
-                  {media.thumbnail && (
-                    <button
-                      type="button"
-                      className="well-btn"
-                      onClick={downloadHdThumbnail}
-                      disabled={thumbBusy}
-                    >
-                      {thumbBusy ? <Loader2 size={14} className="spin" /> : <ImageIcon size={14} />}
-                      <span>{thumbBusy ? 'Saving...' : 'Save HD Thumbnail'}</span>
-                    </button>
-                  )}
+                  <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)', fontWeight: 600 }}>
+                    {activeMode === 'thumbnail'
+                      ? 'Preview full-resolution cover before saving'
+                      : 'Tap any quality card to save immediately'}
+                  </span>
                 </div>
 
                 {activeMode === 'thumbnail' && media.thumbnail ? (
                   <div
                     style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      flexWrap: 'wrap',
-                      gap: 16,
-                      padding: 18,
-                      borderRadius: 16,
+                      padding: 20,
+                      borderRadius: 20,
                       background: 'var(--bg-elevated)',
                       border: '1px solid var(--accent-border)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 16,
                     }}
                   >
-                    <div>
-                      <div style={{ fontFamily: 'var(--font-display)', fontWeight: 700, fontSize: '1.08rem' }}>
-                        Maximum Resolution HD Thumbnail
-                      </div>
-                      <div style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)', marginTop: 4 }}>
-                        Original crisp cover image (YouTube 1280×720 HD / Facebook HD / TikTok / Instagram) — saved privately with zero watermarks.
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="spatial-cta sm"
-                      onClick={downloadHdThumbnail}
-                      disabled={thumbBusy}
+                    <div
+                      style={{
+                        position: 'relative',
+                        width: '100%',
+                        aspectRatio: '16 / 9',
+                        borderRadius: 16,
+                        overflow: 'hidden',
+                        background: '#05070B',
+                        border: '1px solid var(--border-strong)',
+                        boxShadow: '0 20px 50px -20px rgba(0,0,0,0.8)',
+                      }}
                     >
-                      {thumbBusy ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
-                      <span>{thumbBusy ? 'Saving HD...' : 'Download HD Thumbnail'}</span>
-                    </button>
+                      <img
+                        src={media.thumbnail}
+                        alt={`${media.title} HD Thumbnail Preview`}
+                        referrerPolicy="no-referrer"
+                        onError={(e) => {
+                          if (e.currentTarget.src.includes('maxresdefault.jpg')) {
+                            e.currentTarget.src = e.currentTarget.src.replace(
+                              'maxresdefault.jpg',
+                              'hqdefault.jpg'
+                            );
+                          }
+                        }}
+                        style={{
+                          width: '100%',
+                          height: '100%',
+                          objectFit: 'cover',
+                          display: 'block',
+                        }}
+                      />
+                      <span
+                        style={{
+                          position: 'absolute',
+                          top: 12,
+                          left: 12,
+                          padding: '5px 12px',
+                          borderRadius: 999,
+                          background: 'rgba(6, 7, 10, 0.82)',
+                          backdropFilter: 'blur(10px)',
+                          border: '1px solid rgba(16, 185, 129, 0.45)',
+                          color: '#34D399',
+                          fontFamily: 'var(--font-mono)',
+                          fontSize: '0.72rem',
+                          fontWeight: 700,
+                        }}
+                      >
+                        HD COVER PREVIEW · {media.platform}
+                      </span>
+                    </div>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 14,
+                      }}
+                    >
+                      <div>
+                        <div
+                          style={{
+                            fontFamily: 'var(--font-display)',
+                            fontWeight: 700,
+                            fontSize: '1.08rem',
+                          }}
+                        >
+                          Maximum Resolution HD Thumbnail
+                        </div>
+                        <div
+                          style={{
+                            fontSize: '0.84rem',
+                            color: 'var(--ink-secondary)',
+                            marginTop: 3,
+                          }}
+                        >
+                          Original crisp cover image · Saved privately with zero watermarks.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="spatial-cta sm"
+                        onClick={downloadHdThumbnail}
+                        disabled={thumbBusy}
+                      >
+                        {thumbBusy ? (
+                          <Loader2 size={15} className="spin" />
+                        ) : (
+                          <Download size={15} />
+                        )}
+                        <span>{thumbBusy ? 'Saving HD...' : 'Download HD Thumbnail'}</span>
+                      </button>
+                    </div>
                   </div>
                 ) : (
                   <div className="format-grid">
