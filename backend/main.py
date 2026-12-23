@@ -58,6 +58,7 @@ DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 JOBS: Dict[str, Dict[str, Any]] = {}
 RATE_BUCKETS: Dict[str, Deque[float]] = {}
 RECENT_VISITORS: Dict[str, float] = {}
+ADMIN_LOCKOUTS: Dict[str, Dict[str, Any]] = {}
 YT_RAPID_CACHE: Dict[str, Dict[str, Any]] = {}
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()
 RAPIDAPI_HOST = os.getenv("RAPIDAPI_HOST", "ytstream-download-youtube-videos.p.rapidapi.com").strip()
@@ -232,6 +233,7 @@ def default_vault_state() -> Dict[str, Any]:
             "ga_measurement_id": os.getenv("GA_MEASUREMENT_ID", "").strip(),
         },
         "feedbacks": [],
+        "crm_leads": [],
         "analytics": {
             "total_visits": 0,
             "today_date": today_key(),
@@ -247,6 +249,7 @@ def load_vault_state() -> Dict[str, Any]:
         loaded = decrypt_blob(STORE_FILE.read_bytes())
         if loaded and "settings" in loaded and "admin_auth" in loaded:
             loaded.setdefault("analytics", default_vault_state()["analytics"])
+            loaded.setdefault("crm_leads", [])
             return loaded
     state = default_vault_state()
     save_vault_state(state)
@@ -818,8 +821,10 @@ async def security_headers_middleware(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Cross-Origin-Resource-Policy"] = "cross-origin"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
     response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, private"
     response.headers["Pragma"] = "no-cache"
@@ -1282,6 +1287,21 @@ class AdminSettingsUpdate(BaseModel):
 class PasswordChangeRequest(BaseModel):
     current_password: str = Field(..., min_length=4, max_length=128)
     new_password: str = Field(..., min_length=6, max_length=128)
+
+
+class CrmLeadItem(BaseModel):
+    id: str = Field(..., min_length=1, max_length=48)
+    name: str = Field(..., min_length=1, max_length=80)
+    contact: str = Field("", max_length=120)
+    source: str = Field("Website", max_length=50)
+    stage: str = Field("New Lead", max_length=32)
+    value_bdt: int = Field(0, ge=0, le=100_000_000)
+    notes: str = Field("", max_length=600)
+    created_at: Optional[int] = None
+
+
+class CrmSyncRequest(BaseModel):
+    leads: List[CrmLeadItem] = Field(default_factory=list, max_length=300)
 
 
 # ---------------------------------------------------------------------------
@@ -1785,14 +1805,29 @@ async def download_file(
 
 
 # ---------------------------------------------------------------------------
-# Hidden Encrypted Admin Vault Endpoints (/api/vault/*)
+# Hidden Encrypted Admin Vault & CRM Endpoints (/api/vault/*)
 # ---------------------------------------------------------------------------
 @app.post("/api/vault/login")
 async def vault_login(payload: AdminLoginRequest, request: Request):
     enforce_origin_lock(request)
-    check_rate_limit(request, bucket="vault_login", limit=5, window_sec=300)
+    check_rate_limit(request, bucket="vault_login", limit=8, window_sec=300)
+    chash = get_anon_client_hash(request)
+    now = time.time()
+    lock_rec = ADMIN_LOCKOUTS.get(chash)
+    if lock_rec and lock_rec.get("until", 0) > now:
+        wait_min = max(1, int((lock_rec["until"] - now) // 60) + 1)
+        raise HTTPException(
+            status_code=429,
+            detail=f"Vault locked for security after failed attempts. Try again in {wait_min} min.",
+        )
+
     if not verify_password(payload.password, VAULT_STATE["admin_auth"]):
+        fails = (lock_rec.get("fails", 0) if lock_rec else 0) + 1
+        until = now + 900 if fails >= 5 else 0
+        ADMIN_LOCKOUTS[chash] = {"fails": fails, "until": until}
         raise HTTPException(status_code=401, detail="Invalid password.")
+
+    ADMIN_LOCKOUTS.pop(chash, None)
     return {"token": create_admin_token(), "expires_in": ADMIN_SESSION_TTL}
 
 
@@ -1811,12 +1846,14 @@ async def vault_overview(
     return {
         "settings": safe_settings,
         "feedbacks": VAULT_STATE.get("feedbacks", []),
+        "crm_leads": VAULT_STATE.get("crm_leads", []),
         "rating_summary": compute_rating_summary(),
         "analytics": an,
         "diagnostics": {
             "status": "online",
             "ytdlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
             "ffmpeg_ready": bool(FFMPEG_LOCATION),
+            "rapidapi_ready": bool(RAPIDAPI_KEY),
             "pot_provider_active": pot_server_available(),
             "warp_proxy_active": warp_proxy_available(),
             "deno_ready": bool(shutil.which("deno")),
@@ -1826,8 +1863,30 @@ async def vault_overview(
                 1 for j in JOBS.values() if j.get("status") in ("queued", "downloading", "merging")
             ),
             "encrypted_store": True,
+            "brute_force_shield": True,
         },
     }
+
+
+@app.put("/api/vault/crm")
+async def vault_sync_crm(
+    payload: CrmSyncRequest,
+    request: Request,
+    authorization: Optional[str] = Header(default=None),
+):
+    enforce_origin_lock(request)
+    verify_admin_token(authorization)
+    cleaned = []
+    for item in payload.leads[:300]:
+        d = item.model_dump()
+        d["name"] = re.sub(r"[<>]+", "", d["name"].strip())[:80]
+        d["contact"] = re.sub(r"[<>]+", "", d["contact"].strip())[:120]
+        d["notes"] = re.sub(r"[<>]+", "", d["notes"].strip())[:600]
+        d["created_at"] = d.get("created_at") or int(time.time())
+        cleaned.append(d)
+    VAULT_STATE["crm_leads"] = cleaned
+    save_vault_state(VAULT_STATE)
+    return {"ok": True, "crm_leads": cleaned}
 
 
 @app.put("/api/vault/settings")
