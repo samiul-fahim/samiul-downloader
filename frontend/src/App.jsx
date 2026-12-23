@@ -260,7 +260,16 @@ export default function App() {
         }
         if (controller.signal.aborted) return;
         setMedia(data);
-        setActiveMode(data.formats?.video?.length ? 'video' : 'audio');
+        if (data.formats?.video?.length) {
+          setActiveMode('video');
+        } else if (data.formats?.audio?.length) {
+          setActiveMode('audio');
+        } else if (data.thumbnail) {
+          setActiveMode('thumbnail');
+        }
+        if (data.notice) {
+          setError(data.notice);
+        }
       } catch (err) {
         if (err?.name === 'AbortError') return;
         const msg = err?.message || 'Unable to analyze this link.';
