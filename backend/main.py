@@ -589,7 +589,7 @@ def _stream_url_to_file(src_url: str, dest: Path, job: Dict[str, Any], p_start: 
             job["speed_text"] = f"{format_bytes(done / elapsed)}/s"
 
 
-def _run_rapidapi_youtube_download(job_id: str, vid: str, req: DownloadRequest) -> bool:
+def _run_rapidapi_youtube_download(job_id: str, vid: str, req: Any) -> bool:
     job = JOBS[job_id]
     job_dir = TEMP_ROOT / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
