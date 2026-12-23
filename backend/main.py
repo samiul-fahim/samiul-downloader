@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import socket
+import subprocess
 import tempfile
 import time
 import urllib.request
@@ -57,6 +58,9 @@ DOWNLOAD_SEMAPHORE = asyncio.Semaphore(MAX_CONCURRENT_JOBS)
 JOBS: Dict[str, Dict[str, Any]] = {}
 RATE_BUCKETS: Dict[str, Deque[float]] = {}
 RECENT_VISITORS: Dict[str, float] = {}
+YT_RAPID_CACHE: Dict[str, Dict[str, Any]] = {}
+RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()
+RAPIDAPI_HOST = os.getenv("RAPIDAPI_HOST", "ytstream-download-youtube-videos.p.rapidapi.com").strip()
 
 
 def _derive_key(purpose: bytes) -> bytes:
@@ -365,6 +369,389 @@ def extract_youtube_id(url: str) -> Optional[str]:
         if m:
             return m.group(1)
     return None
+
+
+def fetch_youtube_rapidapi(vid: str) -> Optional[Dict[str, Any]]:
+    """Fetches YouTube 4K/HD/MP3 stream metadata via RapidAPI YTStream with 20-min memory cache."""
+    if not RAPIDAPI_KEY or not vid:
+        return None
+    now = time.time()
+    cached = YT_RAPID_CACHE.get(vid)
+    if cached and now - cached["ts"] < 1200:
+        return cached["data"]
+
+    req = urllib.request.Request(
+        f"https://{RAPIDAPI_HOST}/dl?id={quote(vid)}",
+        headers={
+            "x-rapidapi-key": RAPIDAPI_KEY,
+            "x-rapidapi-host": RAPIDAPI_HOST,
+            "User-Agent": "Mozilla/5.0",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=22) as r:
+        data = json.loads(r.read())
+
+    if str(data.get("status", "")).upper() != "OK":
+        raise RuntimeError(data.get("msg") or "YouTube stream unavailable.")
+
+    YT_RAPID_CACHE[vid] = {"ts": now, "data": data}
+    if len(YT_RAPID_CACHE) > 80:
+        oldest = sorted(YT_RAPID_CACHE.items(), key=lambda kv: kv[1]["ts"])[:20]
+        for k, _ in oldest:
+            YT_RAPID_CACHE.pop(k, None)
+    return data
+
+
+def build_rapidapi_analyze_response(data: Dict[str, Any], vid: str) -> Dict[str, Any]:
+    duration = int(data.get("lengthSeconds") or 0) or None
+    formats = data.get("formats") or []
+    adaptive = data.get("adaptiveFormats") or []
+
+    # Best audio stream size estimate
+    best_audio_bytes = 0
+    for f in adaptive:
+        mime = str(f.get("mimeType") or "").lower()
+        if mime.startswith("audio/"):
+            clen = int(f.get("contentLength") or 0)
+            if mime.startswith("audio/mp4") and clen > 0:
+                best_audio_bytes = max(best_audio_bytes, clen)
+            elif best_audio_bytes == 0 and clen > 0:
+                best_audio_bytes = clen
+
+    buckets: Dict[int, Dict[str, Any]] = {}
+    all_v = []
+    for f in formats:
+        if f.get("url") and f.get("height"):
+            all_v.append((f, True))
+    for f in adaptive:
+        mime = str(f.get("mimeType") or "").lower()
+        if f.get("url") and f.get("height") and mime.startswith("video/"):
+            all_v.append((f, False))
+
+    std_heights = [2160, 1440, 1080, 720, 480, 360, 240]
+    for f, has_audio in all_v:
+        h = int(f.get("height") or 0)
+        if h < 240:
+            continue
+        bucket_h = min(std_heights, key=lambda x: abs(x - h))
+        if abs(bucket_h - h) > 120:
+            bucket_h = h
+        mime = str(f.get("mimeType") or "").lower()
+        is_mp4 = 1 if "video/mp4" in mime else 0
+        fps = int(round(f.get("fps") or 0))
+        bitrate = int(f.get("bitrate") or 0)
+        clen = int(f.get("contentLength") or 0)
+        total_est = clen + (0 if has_audio else best_audio_bytes)
+        score = (1 if has_audio and bucket_h <= 360 else 0, is_mp4, fps, bitrate)
+        existing = buckets.get(bucket_h)
+        if not existing or score > existing["_score"]:
+            label_map = {
+                2160: ("4K Ultra HD", "4K 2160p"),
+                1440: ("2K Quad HD", "2K 1440p"),
+                1080: ("Full HD", "1080p"),
+                720: ("HD Ready", "720p"),
+                480: ("Standard", "480p"),
+                360: ("Mobile Fast", "360p"),
+                240: ("Data Saver", "240p"),
+            }
+            tag, res_label = label_map.get(bucket_h, (f"{bucket_h}p HD", f"{bucket_h}p"))
+            buckets[bucket_h] = {
+                "id": f"v_{bucket_h}",
+                "mode": "video",
+                "height": bucket_h,
+                "label": res_label,
+                "badge": tag,
+                "ext": "MP4",
+                "fps": fps if fps >= 50 else None,
+                "size_bytes": total_est if total_est > 0 else None,
+                "size_text": format_bytes(total_est) or "Best size",
+                "recommended": False,
+                "_score": score,
+            }
+
+    video_options: List[Dict[str, Any]] = []
+    for h in sorted(buckets.keys(), reverse=True)[:6]:
+        item = buckets[h].copy()
+        item.pop("_score", None)
+        video_options.append(item)
+
+    if video_options:
+        rec_set = False
+        for target_h in (1080, 2160, 720):
+            for opt in video_options:
+                if opt["height"] == target_h:
+                    opt["recommended"] = True
+                    rec_set = True
+                    break
+            if rec_set:
+                break
+        if not rec_set:
+            video_options[0]["recommended"] = True
+
+    def est_audio(kbps: int) -> str:
+        if duration and duration > 0:
+            return format_bytes(int((kbps * 1000 / 8) * duration)) or "Best size"
+        return "Best size"
+
+    audio_options = [
+        {
+            "id": "a_mp3_320",
+            "mode": "audio",
+            "bitrate": 320,
+            "label": "320 kbps",
+            "badge": "Studio MP3",
+            "ext": "MP3",
+            "size_text": est_audio(320),
+            "recommended": True,
+        },
+        {
+            "id": "a_mp3_192",
+            "mode": "audio",
+            "bitrate": 192,
+            "label": "192 kbps",
+            "badge": "Crystal MP3",
+            "ext": "MP3",
+            "size_text": est_audio(192),
+            "recommended": False,
+        },
+        {
+            "id": "a_mp3_128",
+            "mode": "audio",
+            "bitrate": 128,
+            "label": "128 kbps",
+            "badge": "Standard MP3",
+            "ext": "MP3",
+            "size_text": est_audio(128),
+            "recommended": False,
+        },
+        {
+            "id": "a_m4a_best",
+            "mode": "audio",
+            "bitrate": 0,
+            "label": "Original",
+            "badge": "Fast M4A",
+            "ext": "M4A",
+            "size_text": format_bytes(best_audio_bytes) or est_audio(128),
+            "recommended": False,
+        },
+    ]
+
+    vc = None
+    try:
+        vc = int(data.get("viewCount")) if data.get("viewCount") else None
+    except Exception:
+        vc = None
+
+    return {
+        "title": data.get("title") or "YouTube Video",
+        "uploader": data.get("channelTitle") or "YouTube Creator",
+        "platform": "YouTube",
+        "no_watermark": False,
+        "thumbnail": f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+        "duration": duration,
+        "duration_string": format_duration(duration),
+        "view_count": vc,
+        "webpage_url": f"https://www.youtube.com/watch?v={vid}",
+        "formats": {"video": video_options, "audio": audio_options},
+    }
+
+
+def _stream_url_to_file(src_url: str, dest: Path, job: Dict[str, Any], p_start: float, p_end: float):
+    req = urllib.request.Request(
+        src_url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+            ),
+            "Accept": "*/*",
+        },
+    )
+    max_bytes = MAX_FILESIZE_MB * 1024 * 1024
+    with urllib.request.urlopen(req, timeout=30) as resp, dest.open("wb") as out:
+        total = int(resp.headers.get("Content-Length") or 0)
+        done = 0
+        t0 = time.time()
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out.write(chunk)
+            done += len(chunk)
+            if done > max_bytes:
+                raise RuntimeError(f"File exceeds {MAX_FILESIZE_MB}MB limit.")
+            now = time.time()
+            job["updated_at"] = now
+            if total > 0:
+                frac = min(1.0, done / total)
+                job["progress"] = round(p_start + frac * (p_end - p_start), 1)
+            elapsed = max(0.2, now - t0)
+            job["speed_text"] = f"{format_bytes(done / elapsed)}/s"
+
+
+def _run_rapidapi_youtube_download(job_id: str, vid: str, req: DownloadRequest) -> bool:
+    job = JOBS[job_id]
+    job_dir = TEMP_ROOT / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    brand_suffix = (VAULT_STATE["settings"].get("brand_suffix") or "Samiul Downloader").strip()
+
+    data = fetch_youtube_rapidapi(vid)
+    if not data:
+        return False
+
+    title = sanitize_filename(data.get("title") or "YouTube Video")
+    formats = data.get("formats") or []
+    adaptive = data.get("adaptiveFormats") or []
+    ffmpeg_bin = str(Path(FFMPEG_LOCATION) / "ffmpeg") if FFMPEG_LOCATION else (shutil.which("ffmpeg") or "ffmpeg")
+
+    # Pick best audio stream (prefer audio/mp4 for fastest lossless MP4 muxing)
+    audio_streams = [
+        f for f in adaptive if f.get("url") and str(f.get("mimeType") or "").lower().startswith("audio/")
+    ]
+    audio_streams.sort(
+        key=lambda f: (1 if "audio/mp4" in str(f.get("mimeType") or "").lower() else 0, int(f.get("bitrate") or 0)),
+        reverse=True,
+    )
+
+    job["status"] = "downloading"
+    job["stage"] = "Downloading high-speed stream..."
+    job["progress"] = 8.0
+
+    if req.mode == "audio":
+        if not audio_streams:
+            raise RuntimeError("No audio stream found for this video.")
+        best_a = audio_streams[0]
+        raw_a = job_dir / "audio_raw.m4a"
+        _stream_url_to_file(best_a["url"], raw_a, job, 10.0, 82.0)
+
+        if req.ext == "m4a" or req.bitrate == 0:
+            final_file = raw_a
+            suffix = ".m4a"
+        else:
+            job["status"] = "merging"
+            job["stage"] = "Encoding studio MP3..."
+            job["progress"] = 88.0
+            final_file = job_dir / "output.mp3"
+            br = f"{req.bitrate or 320}k"
+            subprocess.run(
+                [ffmpeg_bin, "-y", "-i", str(raw_a), "-vn", "-c:a", "libmp3lame", "-b:a", br, str(final_file)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            suffix = ".mp3"
+    else:
+        target_h = req.height or 1080
+        # Check if muxed stream satisfies <= 360p directly (ultra fast!)
+        muxed_match = None
+        if target_h <= 360:
+            muxed = [f for f in formats if f.get("url") and int(f.get("height") or 0) <= target_h]
+            if muxed:
+                muxed.sort(key=lambda f: int(f.get("height") or 0), reverse=True)
+                muxed_match = muxed[0]
+
+        if muxed_match:
+            final_file = job_dir / "output.mp4"
+            _stream_url_to_file(muxed_match["url"], final_file, job, 10.0, 95.0)
+            suffix = ".mp4"
+        else:
+            v_streams = [
+                f
+                for f in adaptive
+                if f.get("url")
+                and str(f.get("mimeType") or "").lower().startswith("video/")
+                and int(f.get("height") or 0) <= target_h + 60
+            ]
+            if not v_streams:
+                v_streams = [
+                    f
+                    for f in adaptive
+                    if f.get("url") and str(f.get("mimeType") or "").lower().startswith("video/")
+                ]
+            if not v_streams:
+                raise RuntimeError("No matching video resolution found.")
+
+            # Prefer highest height <= target_h, preferring MP4 codec for lossless fast mux
+            v_streams.sort(
+                key=lambda f: (
+                    int(f.get("height") or 0),
+                    1 if "video/mp4" in str(f.get("mimeType") or "").lower() else 0,
+                    int(f.get("fps") or 0),
+                    int(f.get("bitrate") or 0),
+                ),
+                reverse=True,
+            )
+            best_v = v_streams[0]
+            if not audio_streams:
+                raise RuntimeError("Audio track unavailable for HD mux.")
+            best_a = audio_streams[0]
+
+            v_ext = ".mp4" if "video/mp4" in str(best_v.get("mimeType") or "").lower() else ".webm"
+            v_file = job_dir / f"v_raw{v_ext}"
+            a_file = job_dir / "a_raw.m4a"
+            _stream_url_to_file(best_v["url"], v_file, job, 10.0, 74.0)
+            job["stage"] = "Fetching studio audio track..."
+            _stream_url_to_file(best_a["url"], a_file, job, 74.0, 88.0)
+
+            job["status"] = "merging"
+            job["stage"] = "Packaging crisp HD MP4..."
+            job["progress"] = 92.0
+            final_file = job_dir / "output.mp4"
+            # Lossless stream copy mux into MP4 (VP9+AAC or H264+AAC both work cleanly in FFmpeg)
+            res = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-i",
+                    str(v_file),
+                    "-i",
+                    str(a_file),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(final_file),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if res.returncode != 0 or not final_file.is_file():
+                # Fallback container copy with AAC audio if audio codec was opus
+                subprocess.run(
+                    [
+                        ffmpeg_bin,
+                        "-y",
+                        "-i",
+                        str(v_file),
+                        "-i",
+                        str(a_file),
+                        "-c:v",
+                        "copy",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "192k",
+                        "-movflags",
+                        "+faststart",
+                        str(final_file),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            suffix = ".mp4"
+
+    download_name = f"{title} ({brand_suffix}){suffix}" if brand_suffix else f"{title}{suffix}"
+    job["status"] = "ready"
+    job["stage"] = "Transferring securely to your device..."
+    job["progress"] = 100.0
+    job["file_path"] = str(final_file)
+    job["filename"] = download_name
+    job["filesize"] = final_file.stat().st_size
+    job["filesize_text"] = format_bytes(final_file.stat().st_size)
+    job["updated_at"] = time.time()
+    record_download_stat("YouTube")
+    return True
 
 
 def fetch_youtube_oembed(url: str) -> Optional[Dict[str, Any]]:
@@ -1126,6 +1513,17 @@ async def analyze_media(
     url = validate_public_url(payload.url)
     tiktok = is_tiktok_url(url)
 
+    # Fast, zero-cookie YouTube 4K extraction via RapidAPI YTStream when configured
+    if is_youtube_url(url) and RAPIDAPI_KEY:
+        vid = extract_youtube_id(url)
+        if vid:
+            try:
+                rdata = await asyncio.to_thread(fetch_youtube_rapidapi, vid)
+                if rdata:
+                    return build_rapidapi_analyze_response(rdata, vid)
+            except Exception:
+                pass
+
     try:
         info = await asyncio.to_thread(extract_with_resilience, url)
     except Exception as exc:
@@ -1179,6 +1577,21 @@ def _run_download_job(job_id: str, raw_url: str, req: DownloadRequest):
     url = normalize_media_url(raw_url)
     tiktok = is_tiktok_url(url)
     brand_suffix = (VAULT_STATE["settings"].get("brand_suffix") or "Samiul Downloader").strip()
+
+    # Fast zero-cookie YouTube 4K/MP3 download via RapidAPI YTStream + FFmpeg lossless mux
+    if is_youtube_url(url) and RAPIDAPI_KEY:
+        vid = extract_youtube_id(url)
+        if vid:
+            try:
+                if _run_rapidapi_youtube_download(job_id, vid, req):
+                    return
+            except Exception as exc:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                job["status"] = "error"
+                job["stage"] = "Unable to complete"
+                job["error"] = str(exc)[:220] or "YouTube download failed."
+                job["updated_at"] = time.time()
+                return
 
     def progress_hook(d: Dict[str, Any]):
         status = d.get("status")
