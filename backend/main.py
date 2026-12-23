@@ -11,6 +11,7 @@ import shutil
 import socket
 import tempfile
 import time
+import urllib.request
 import uuid
 from collections import deque
 from contextlib import asynccontextmanager
@@ -22,7 +23,7 @@ from urllib.parse import quote, urlparse
 import yt_dlp
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel, Field
 
 # ---------------------------------------------------------------------------
@@ -560,22 +561,42 @@ def friendly_media_error(exc: Exception) -> str:
     return "Could not process this link right now. Please check that the video is public and try again."
 
 
+def get_active_cookies_file() -> Optional[str]:
+    """Checks runtime encrypted vault cookies first, then YTDLP_COOKIES_PATH / YTDLP_COOKIES_B64."""
+    vault_cookies = (VAULT_STATE.get("settings") or {}).get("yt_cookies_text", "").strip()
+    if vault_cookies:
+        try:
+            cookie_path = TEMP_ROOT / "_vault_cookies.txt"
+            cookie_path.write_text(vault_cookies, encoding="utf-8")
+            try:
+                os.chmod(cookie_path, 0o600)
+            except Exception:
+                pass
+            return str(cookie_path)
+        except Exception:
+            pass
+    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
+        return COOKIES_FILE
+    return None
+
+
 def base_ydl_opts(yt_strategy: Optional[str] = None) -> Dict[str, Any]:
     """
-    Build optimized yt-dlp options:
-    - Forces IPv4 (source_address='0.0.0.0') to avoid YouTube datacenter IPv6 blocks
-    - Automatically wires local bgutil-pot PO-Token server (127.0.0.1:4416) when running
-    - Supports multi-strategy YouTube client fallback for Shorts & Long videos
+    Build fast yt-dlp options:
+    - Forces IPv4 to avoid datacenter IPv6 blocks
+    - With cookies, extracts 4K YouTube videos & Shorts in 2-4 seconds
+    - Without cookies, avoids slow sequential 40s hangs on 0.1 vCPU free containers
     """
+    cookie_path = get_active_cookies_file()
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
         "geo_bypass": True,
         "nocheckcertificate": True,
-        "source_address": "0.0.0.0",  # Force IPv4 — critical for cloud/Render YouTube speed!
-        "socket_timeout": 18,
-        "retries": 2,
+        "source_address": "0.0.0.0",
+        "socket_timeout": 12,
+        "retries": 1,
         "fragment_retries": 2,
         "http_headers": {
             "User-Agent": (
@@ -588,34 +609,35 @@ def base_ydl_opts(yt_strategy: Optional[str] = None) -> Dict[str, Any]:
     }
 
     extractor_args: Dict[str, Any] = {}
-    if pot_server_available():
-        extractor_args["youtubepot-bgutilhttp"] = {"base_url": ["http://127.0.0.1:4416"]}
-
-    if yt_strategy == "mweb_pot":
-        extractor_args["youtube"] = {"player_client": ["mweb", "android_vr"]}
-    elif yt_strategy == "tv_ios":
-        extractor_args["youtube"] = {"player_client": ["tv_embedded", "ios", "android"]}
-    elif yt_strategy == "web_default":
-        extractor_args["youtube"] = {"player_client": ["web", "web_safari"]}
+    if cookie_path:
+        opts["cookiefile"] = cookie_path
+        if yt_strategy == "cookie_tv":
+            extractor_args["youtube"] = {"player_client": ["tv", "web"]}
+    else:
+        if yt_strategy == "fast_mobile":
+            extractor_args["youtube"] = {"player_client": ["android_vr", "ios"]}
+        elif yt_strategy == "fast_tv":
+            extractor_args["youtube"] = {"player_client": ["tv_embedded", "mweb"]}
 
     if extractor_args:
         opts["extractor_args"] = extractor_args
 
     if FFMPEG_LOCATION:
         opts["ffmpeg_location"] = FFMPEG_LOCATION
-    if COOKIES_FILE and Path(COOKIES_FILE).is_file():
-        opts["cookiefile"] = COOKIES_FILE
     return opts
 
 
 def extract_with_resilience(raw_url: str) -> Dict[str, Any]:
     url = normalize_media_url(raw_url)
-    # For YouTube: try fastest cloud-friendly PO-token strategies first!
-    strategies: List[Optional[str]] = (
-        ["mweb_pot", "tv_ios", "web_default"] if is_youtube_url(url) else [None]
-    )
-    last_exc: Optional[Exception] = None
+    has_cookies = bool(get_active_cookies_file())
+    if is_youtube_url(url):
+        strategies: List[Optional[str]] = (
+            [None, "cookie_tv"] if has_cookies else ["fast_mobile", "fast_tv"]
+        )
+    else:
+        strategies = [None]
 
+    last_exc: Optional[Exception] = None
     for strat in strategies:
         try:
             opts = base_ydl_opts(yt_strategy=strat)
@@ -628,7 +650,6 @@ def extract_with_resilience(raw_url: str) -> Dict[str, Any]:
                     first = next((e for e in info["entries"] if e), None)
                     if first:
                         info = first
-                # Record which strategy worked so download can reuse it immediately!
                 info["_matched_strategy"] = strat
                 return info
         except Exception as exc:
@@ -821,6 +842,12 @@ class AnalyzeRequest(BaseModel):
     url: str = Field(..., min_length=6, max_length=2048)
 
 
+class ThumbnailRequest(BaseModel):
+    thumbnail_url: str = Field(..., min_length=8, max_length=2048)
+    title: str = Field("Thumbnail", max_length=150)
+    video_url: Optional[str] = Field(None, max_length=2048)
+
+
 class DownloadRequest(BaseModel):
     url: str = Field(..., min_length=6, max_length=2048)
     mode: str = Field("video", pattern="^(video|audio)$")
@@ -859,6 +886,7 @@ class AdminSettingsUpdate(BaseModel):
     show_coming_soon: Optional[bool] = None
     announcement_text: Optional[str] = Field(None, max_length=240)
     ga_measurement_id: Optional[str] = Field(None, max_length=40)
+    yt_cookies_text: Optional[str] = Field(None, max_length=200000)
 
 
 class PasswordChangeRequest(BaseModel):
@@ -925,6 +953,92 @@ async def submit_feedback(
     return {"ok": True, "rating_summary": compute_rating_summary()}
 
 
+def pick_best_thumbnail(info: Dict[str, Any], raw_url: str) -> Optional[str]:
+    """Upgrades YouTube thumbnails to 1280x720 maxresdefault.jpg; picks highest-res for FB/all platforms."""
+    vid_id = info.get("id")
+    if is_youtube_url(raw_url) and vid_id and re.match(r"^[A-Za-z0-9_-]{11}$", str(vid_id)):
+        return f"https://i.ytimg.com/vi/{vid_id}/maxresdefault.jpg"
+    thumbs = info.get("thumbnails") or []
+    best_url = info.get("thumbnail")
+    best_area = 0
+    for t in thumbs:
+        u = t.get("url")
+        if not u:
+            continue
+        area = (t.get("width") or 0) * (t.get("height") or 0)
+        if area >= best_area:
+            best_area = area
+            best_url = u
+    return best_url
+
+
+@app.post("/api/thumbnail")
+async def fetch_hd_thumbnail(
+    payload: ThumbnailRequest,
+    request: Request,
+    x_client_auth: Optional[str] = Header(default=None),
+):
+    """Fetches highest-resolution thumbnail (YouTube maxresdefault / Facebook HD / etc.) with branded rename."""
+    verify_client_auth(request, x_client_auth)
+    check_rate_limit(request, bucket="thumb", limit=30, window_sec=60)
+    thumb_url = validate_public_url(payload.thumbnail_url)
+    brand_suffix = (VAULT_STATE["settings"].get("brand_suffix") or "Samiul Downloader").strip()
+
+    candidates = [thumb_url]
+    # If YouTube maxresdefault returns 404 for older videos, gracefully cascade to sddefault -> hqdefault
+    if "i.ytimg.com/vi/" in thumb_url and "maxresdefault.jpg" in thumb_url:
+        candidates.append(thumb_url.replace("maxresdefault.jpg", "sddefault.jpg"))
+        candidates.append(thumb_url.replace("maxresdefault.jpg", "hqdefault.jpg"))
+
+    def _download_img():
+        last_err = None
+        for u in candidates:
+            try:
+                req = urllib.request.Request(
+                    u,
+                    headers={
+                        "User-Agent": (
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+                        )
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = resp.read(15 * 1024 * 1024)
+                    ctype = resp.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
+                    if data and len(data) > 1000:
+                        return data, ctype
+            except Exception as e:
+                last_err = e
+                continue
+        raise last_err or RuntimeError("Thumbnail unavailable.")
+
+    try:
+        img_bytes, ctype = await asyncio.to_thread(_download_img)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Could not fetch HD thumbnail for this link.")
+
+    ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
+    clean_title = sanitize_filename(payload.title or "Thumbnail")
+    filename = (
+        f"{clean_title} - Thumbnail ({brand_suffix}){ext}"
+        if brand_suffix
+        else f"{clean_title} - Thumbnail{ext}"
+    )
+    ascii_fb = re.sub(r"[^\x20-\x7E]+", "_", filename).replace('"', "")
+    encoded_utf8 = quote(filename)
+
+    return Response(
+        content=img_bytes,
+        media_type=ctype,
+        headers={
+            "Content-Disposition": f'attachment; filename="{ascii_fb}"; filename*=UTF-8\'\'{encoded_utf8}',
+            "X-Filename": encoded_utf8,
+            "Cache-Control": "no-store, private",
+        },
+    )
+
+
 @app.post("/api/analyze")
 async def analyze_media(
     payload: AnalyzeRequest,
@@ -942,9 +1056,7 @@ async def analyze_media(
         raise HTTPException(status_code=422, detail=friendly_media_error(exc))
 
     qualities = build_quality_options(info, tiktok_mode=tiktok)
-    thumbnail = info.get("thumbnail")
-    if not thumbnail and info.get("thumbnails"):
-        thumbnail = info["thumbnails"][-1].get("url")
+    thumbnail = pick_best_thumbnail(info, url)
 
     duration = info.get("duration")
     raw_platform = info.get("extractor_key") or info.get("extractor") or "Media"
@@ -1018,9 +1130,13 @@ def _run_download_job(job_id: str, raw_url: str, req: DownloadRequest):
         elif d.get("status") == "finished":
             job["progress"] = 98.0
 
-    strategies: List[Optional[str]] = (
-        ["mweb_pot", "tv_ios", "web_default"] if is_youtube_url(url) else [None]
-    )
+    has_cookies = bool(get_active_cookies_file())
+    if is_youtube_url(url):
+        strategies: List[Optional[str]] = (
+            [None, "cookie_tv"] if has_cookies else ["fast_mobile", "fast_tv"]
+        )
+    else:
+        strategies = [None]
     last_exc: Optional[Exception] = None
 
     for strat in strategies:
@@ -1235,8 +1351,9 @@ async def vault_overview(
     if an.get("today_date") != today_key():
         an["today_date"] = today_key()
         an["today_visits"] = 0
+    safe_settings = {k: v for k, v in VAULT_STATE["settings"].items() if k != "yt_cookies_text"}
     return {
-        "settings": VAULT_STATE["settings"],
+        "settings": safe_settings,
         "feedbacks": VAULT_STATE.get("feedbacks", []),
         "rating_summary": compute_rating_summary(),
         "analytics": an,
@@ -1246,7 +1363,7 @@ async def vault_overview(
             "ffmpeg_ready": bool(FFMPEG_LOCATION),
             "pot_provider_active": pot_server_available(),
             "deno_ready": bool(shutil.which("deno")),
-            "cookies_configured": bool(COOKIES_FILE),
+            "cookies_configured": bool(get_active_cookies_file()),
             "uptime_seconds": int(time.time() - APP_START_TIME),
             "active_jobs": sum(
                 1 for j in JOBS.values() if j.get("status") in ("queued", "downloading", "merging")
