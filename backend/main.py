@@ -61,6 +61,7 @@ RECENT_VISITORS: Dict[str, float] = {}
 YT_RAPID_CACHE: Dict[str, Dict[str, Any]] = {}
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()
 RAPIDAPI_HOST = os.getenv("RAPIDAPI_HOST", "ytstream-download-youtube-videos.p.rapidapi.com").strip()
+RAPIDAPI_DL_HOST = os.getenv("RAPIDAPI_DL_HOST", "youtube-info-download-api.p.rapidapi.com").strip()
 
 
 def _derive_key(purpose: bytes) -> bytes:
@@ -590,158 +591,108 @@ def _stream_url_to_file(src_url: str, dest: Path, job: Dict[str, Any], p_start: 
 
 
 def _run_rapidapi_youtube_download(job_id: str, vid: str, req: Any) -> bool:
+    """
+    Downloads ready-muxed 4K/2K/1080p/720p/480p/360p MP4 or 320kbps MP3/M4A via
+    YouTube Info & Download API (500/day free, zero googlevideo 403, minimal RAM on Render!).
+    """
+    if not RAPIDAPI_KEY or not vid:
+        return False
+
     job = JOBS[job_id]
     job_dir = TEMP_ROOT / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     brand_suffix = (VAULT_STATE["settings"].get("brand_suffix") or "Samiul Downloader").strip()
+    watch_url = f"https://www.youtube.com/watch?v={vid}"
 
-    data = fetch_youtube_rapidapi(vid)
-    if not data:
-        return False
-
-    title = sanitize_filename(data.get("title") or "YouTube Video")
-    formats = data.get("formats") or []
-    adaptive = data.get("adaptiveFormats") or []
-    ffmpeg_bin = str(Path(FFMPEG_LOCATION) / "ffmpeg") if FFMPEG_LOCATION else (shutil.which("ffmpeg") or "ffmpeg")
-
-    # Pick best audio stream (prefer audio/mp4 for fastest lossless MP4 muxing)
-    audio_streams = [
-        f for f in adaptive if f.get("url") and str(f.get("mimeType") or "").lower().startswith("audio/")
-    ]
-    audio_streams.sort(
-        key=lambda f: (1 if "audio/mp4" in str(f.get("mimeType") or "").lower() else 0, int(f.get("bitrate") or 0)),
-        reverse=True,
-    )
-
-    job["status"] = "downloading"
-    job["stage"] = "Downloading high-speed stream..."
-    job["progress"] = 8.0
-
+    # Map requested mode/height/ext to exact API format token
     if req.mode == "audio":
-        if not audio_streams:
-            raise RuntimeError("No audio stream found for this video.")
-        best_a = audio_streams[0]
-        raw_a = job_dir / "audio_raw.m4a"
-        _stream_url_to_file(best_a["url"], raw_a, job, 10.0, 82.0)
-
         if req.ext == "m4a" or req.bitrate == 0:
-            final_file = raw_a
+            fmt = "m4a"
             suffix = ".m4a"
         else:
-            job["status"] = "merging"
-            job["stage"] = "Encoding studio MP3..."
-            job["progress"] = 88.0
-            final_file = job_dir / "output.mp3"
-            br = f"{req.bitrate or 320}k"
-            subprocess.run(
-                [ffmpeg_bin, "-y", "-i", str(raw_a), "-vn", "-c:a", "libmp3lame", "-b:a", br, str(final_file)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            fmt = "mp3"
             suffix = ".mp3"
+        extra = f"&audio_quality={req.bitrate or 320}" if fmt == "mp3" else ""
     else:
-        target_h = req.height or 1080
-        # Check if muxed stream satisfies <= 360p directly (ultra fast!)
-        muxed_match = None
-        if target_h <= 360:
-            muxed = [f for f in formats if f.get("url") and int(f.get("height") or 0) <= target_h]
-            if muxed:
-                muxed.sort(key=lambda f: int(f.get("height") or 0), reverse=True)
-                muxed_match = muxed[0]
-
-        if muxed_match:
-            final_file = job_dir / "output.mp4"
-            _stream_url_to_file(muxed_match["url"], final_file, job, 10.0, 95.0)
-            suffix = ".mp4"
+        h = int(req.height or 1080)
+        if h >= 2160:
+            fmt = "4k"
+        elif h >= 1440:
+            fmt = "1440"
+        elif h >= 1080:
+            fmt = "1080"
+        elif h >= 720:
+            fmt = "720"
+        elif h >= 480:
+            fmt = "480"
+        elif h >= 360:
+            fmt = "360"
         else:
-            v_streams = [
-                f
-                for f in adaptive
-                if f.get("url")
-                and str(f.get("mimeType") or "").lower().startswith("video/")
-                and int(f.get("height") or 0) <= target_h + 60
-            ]
-            if not v_streams:
-                v_streams = [
-                    f
-                    for f in adaptive
-                    if f.get("url") and str(f.get("mimeType") or "").lower().startswith("video/")
-                ]
-            if not v_streams:
-                raise RuntimeError("No matching video resolution found.")
+            fmt = "240"
+        suffix = ".mp4"
+        extra = ""
 
-            # Prefer highest height <= target_h, preferring MP4 codec for lossless fast mux
-            v_streams.sort(
-                key=lambda f: (
-                    int(f.get("height") or 0),
-                    1 if "video/mp4" in str(f.get("mimeType") or "").lower() else 0,
-                    int(f.get("fps") or 0),
-                    int(f.get("bitrate") or 0),
-                ),
-                reverse=True,
-            )
-            best_v = v_streams[0]
-            if not audio_streams:
-                raise RuntimeError("Audio track unavailable for HD mux.")
-            best_a = audio_streams[0]
+    job["status"] = "downloading"
+    job["stage"] = "Preparing studio-quality YouTube stream..."
+    job["progress"] = 8.0
+    job["updated_at"] = time.time()
 
-            v_ext = ".mp4" if "video/mp4" in str(best_v.get("mimeType") or "").lower() else ".webm"
-            v_file = job_dir / f"v_raw{v_ext}"
-            a_file = job_dir / "a_raw.m4a"
-            _stream_url_to_file(best_v["url"], v_file, job, 10.0, 74.0)
-            job["stage"] = "Fetching studio audio track..."
-            _stream_url_to_file(best_a["url"], a_file, job, 74.0, 88.0)
+    init_url = (
+        f"https://{RAPIDAPI_DL_HOST}/ajax/download.php"
+        f"?url={quote(watch_url, safe='')}&format={quote(fmt, safe='')}{extra}&add_info=1"
+    )
+    init_req = urllib.request.Request(
+        init_url,
+        headers={
+            "x-rapidapi-key": RAPIDAPI_KEY,
+            "x-rapidapi-host": RAPIDAPI_DL_HOST,
+            "User-Agent": "Mozilla/5.0",
+        },
+    )
+    init_data = json.loads(urllib.request.urlopen(init_req, timeout=25).read())
+    if not init_data.get("success") or not init_data.get("id"):
+        raise RuntimeError(init_data.get("message") or "Could not prepare this YouTube quality.")
 
-            job["status"] = "merging"
-            job["stage"] = "Packaging crisp HD MP4..."
-            job["progress"] = 92.0
-            final_file = job_dir / "output.mp4"
-            # Lossless stream copy mux into MP4 (VP9+AAC or H264+AAC both work cleanly in FFmpeg)
-            res = subprocess.run(
-                [
-                    ffmpeg_bin,
-                    "-y",
-                    "-i",
-                    str(v_file),
-                    "-i",
-                    str(a_file),
-                    "-c",
-                    "copy",
-                    "-movflags",
-                    "+faststart",
-                    str(final_file),
-                ],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            if res.returncode != 0 or not final_file.is_file():
-                # Fallback container copy with AAC audio if audio codec was opus
-                subprocess.run(
-                    [
-                        ffmpeg_bin,
-                        "-y",
-                        "-i",
-                        str(v_file),
-                        "-i",
-                        str(a_file),
-                        "-c:v",
-                        "copy",
-                        "-c:a",
-                        "aac",
-                        "-b:a",
-                        "192k",
-                        "-movflags",
-                        "+faststart",
-                        str(final_file),
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            suffix = ".mp4"
+    remote_id = str(init_data["id"])
+    raw_title = init_data.get("title") or (YT_RAPID_CACHE.get(vid, {}).get("data") or {}).get("title") or "YouTube Video"
+    clean_title = sanitize_filename(raw_title)
 
-    download_name = f"{title} ({brand_suffix}){suffix}" if brand_suffix else f"{title}{suffix}"
+    # Poll remote mux progress cleanly (uses 0 CPU/RAM on Render!)
+    dl_url = None
+    for _ in range(75):
+        prog_req = urllib.request.Request(
+            f"https://{RAPIDAPI_DL_HOST}/api/progress?id={quote(remote_id, safe='')}",
+            headers={
+                "x-rapidapi-key": RAPIDAPI_KEY,
+                "x-rapidapi-host": RAPIDAPI_DL_HOST,
+                "User-Agent": "Mozilla/5.0",
+            },
+        )
+        p = json.loads(urllib.request.urlopen(prog_req, timeout=20).read())
+        remote_prog = int(p.get("progress") or 0)  # 0 .. 1000
+        job["updated_at"] = time.time()
+        job["progress"] = round(10.0 + min(1.0, remote_prog / 1000.0) * 52.0, 1)
+        job["stage"] = "Packaging crisp studio video & audio..." if remote_prog < 950 else "Streaming finalized file..."
+
+        if p.get("download_url"):
+            dl_url = p["download_url"]
+            break
+        if str(p.get("text") or "").lower() in ("error", "failed"):
+            raise RuntimeError("Source conversion failed. Please try another resolution.")
+        time.sleep(1.2)
+
+    if not dl_url:
+        raise RuntimeError("Timed out preparing high-resolution stream. Please try 1080p or 720p.")
+
+    final_file = job_dir / f"output{suffix}"
+    job["status"] = "merging"
+    job["stage"] = "Transferring ready-muxed studio file..."
+    _stream_url_to_file(dl_url, final_file, job, 64.0, 99.0)
+
+    if not final_file.is_file() or final_file.stat().st_size < 1024:
+        raise RuntimeError("Downloaded file was empty.")
+
+    download_name = f"{clean_title} ({brand_suffix}){suffix}" if brand_suffix else f"{clean_title}{suffix}"
     job["status"] = "ready"
     job["stage"] = "Transferring securely to your device..."
     job["progress"] = 100.0
