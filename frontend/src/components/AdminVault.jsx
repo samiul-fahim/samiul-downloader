@@ -55,6 +55,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
   const [curPwd, setCurPwd] = useState('');
   const [nextPwd, setNextPwd] = useState('');
   const [endpointInput, setEndpointInput] = useState(apiBase);
+  const [ytCookiesInput, setYtCookiesInput] = useState('');
 
   const showToast = (msg) => {
     setToast(msg);
@@ -706,6 +707,29 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                   </div>
                 </div>
               )}
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  saveSettings({ ...settings, yt_cookies_text: ytCookiesInput.trim() });
+                  setYtCookiesInput('');
+                }}
+                style={{ marginTop: 18, paddingTop: 16, borderTop: '1px solid rgba(255,255,255,0.09)' }}
+              >
+                <div className="vault-field">
+                  <label>YouTube 4K Unlock — Paste Netscape cookies.txt (Encrypted)</label>
+                  <textarea
+                    rows={3}
+                    value={ytCookiesInput}
+                    onChange={(e) => setYtCookiesInput(e.target.value)}
+                    placeholder="# Netscape HTTP Cookie File... (Export from a secondary YouTube account using 'Get cookies.txt LOCALLY')"
+                  />
+                </div>
+                <button type="submit" className="vault-primary-btn" disabled={loading}>
+                  <Save size={15} />
+                  <span>Save Encrypted YouTube Cookies</span>
+                </button>
+              </form>
 
               <form onSubmit={handleSaveEndpoint} style={{ marginTop: 20 }}>
                 <div className="vault-field">
