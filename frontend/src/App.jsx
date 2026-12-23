@@ -15,6 +15,7 @@ import {
   Film,
   Flame,
   Heart,
+  Image as ImageIcon,
   KeyRound,
   Layers,
   Link2,
@@ -96,6 +97,7 @@ export default function App() {
   // Job & Masked Blob download state
   const [job, setJob] = useState(null);
   const [activeFormatId, setActiveFormatId] = useState(null);
+  const [thumbBusy, setThumbBusy] = useState(false);
   const blobUrlRef = useRef('');
   const pollTimerRef = useRef(null);
   const inputRef = useRef(null);
@@ -167,6 +169,9 @@ export default function App() {
   }, [apiUrl]);
 
   useEffect(() => {
+    if (DEFAULT_PUBLIC_CONFIG.ga_measurement_id) {
+      injectGoogleAnalytics(DEFAULT_PUBLIC_CONFIG.ga_measurement_id);
+    }
     initSession();
   }, [initSession]);
 
@@ -404,6 +409,41 @@ export default function App() {
       setActiveFormatId(null);
       setJob(null);
       setError(err?.message || 'Failed to start download.');
+    }
+  };
+
+  const downloadHdThumbnail = async () => {
+    if (!media?.thumbnail || thumbBusy) return;
+    setThumbBusy(true);
+    setError('');
+    try {
+      const res = await authedFetch('/api/thumbnail', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          thumbnail_url: media.thumbnail,
+          title: media.title || 'Thumbnail',
+          video_url: media.webpage_url || url.trim(),
+        }),
+      });
+      if (!res.ok) throw new Error('Could not download HD thumbnail.');
+      const headerName = res.headers.get('X-Filename');
+      const fname = headerName
+        ? decodeURIComponent(headerName)
+        : `${media.title || 'Thumbnail'} - Thumbnail (Samiul Downloader).jpg`;
+      const blob = await res.blob();
+      const bUrl = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = bUrl;
+      a.download = fname;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(bUrl), 15000);
+    } catch (err) {
+      setError(err?.message || 'Thumbnail download failed.');
+    } finally {
+      setThumbBusy(false);
     }
   };
 
@@ -680,6 +720,7 @@ export default function App() {
                 <div className="chip-row">
                   <span className="micro-chip">4K &amp; Shorts</span>
                   <span className="micro-chip">No Watermark</span>
+                  <span className="micro-chip">HD Thumbnail</span>
                   <span className="micro-chip">320kbps MP3</span>
                   <span className="micro-chip">Zero Ads</span>
                 </div>
@@ -776,63 +817,117 @@ export default function App() {
                       onClick={() => setActiveMode('audio')}
                     >
                       <Music size={15} />
-                      <span>Audio · MP3 / M4A</span>
+                      <span>Audio · MP3</span>
                     </button>
+                    {media.thumbnail && (
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeMode === 'thumbnail'}
+                        className={`seg-btn ${activeMode === 'thumbnail' ? 'active' : ''}`}
+                        onClick={() => setActiveMode('thumbnail')}
+                      >
+                        <ImageIcon size={15} />
+                        <span>HD Thumbnail</span>
+                      </button>
+                    )}
                   </div>
 
-                  <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)', fontWeight: 600 }}>
-                    Tap any quality card to save immediately
-                  </span>
+                  {media.thumbnail && (
+                    <button
+                      type="button"
+                      className="well-btn"
+                      onClick={downloadHdThumbnail}
+                      disabled={thumbBusy}
+                    >
+                      {thumbBusy ? <Loader2 size={14} className="spin" /> : <ImageIcon size={14} />}
+                      <span>{thumbBusy ? 'Saving...' : 'Save HD Thumbnail'}</span>
+                    </button>
+                  )}
                 </div>
 
-                <div className="format-grid">
-                  {activeOptions.map((opt) => {
-                    const isBusy = activeFormatId === opt.id;
-                    return (
-                      <button
-                        key={opt.id}
-                        type="button"
-                        className={`quality-card ${opt.recommended ? 'recommended' : ''}`}
-                        disabled={Boolean(activeFormatId)}
-                        onClick={() => startFormatDownload(opt)}
-                      >
-                        <div className="quality-top">
-                          <span className="quality-res">{opt.label}</span>
-                          <span className="ext-chip">
-                            {opt.fps ? `${opt.fps}fps · ` : ''}
-                            {opt.ext}
-                          </span>
-                        </div>
-
-                        <div className="quality-meta">
-                          <span>{opt.badge}</span>
-                          <span style={{ fontFamily: 'var(--font-mono)' }}>{opt.size_text}</span>
-                        </div>
-
-                        <div className="quality-foot">
-                          {opt.recommended ? (
-                            <span className="best-tag">
-                              <Crown size={12} />
-                              BEST PICK
+                {activeMode === 'thumbnail' && media.thumbnail ? (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      flexWrap: 'wrap',
+                      gap: 16,
+                      padding: 18,
+                      borderRadius: 16,
+                      background: 'var(--bg-elevated)',
+                      border: '1px solid var(--accent-border)',
+                    }}
+                  >
+                    <div>
+                      <div style={{ fontFamily: 'var(--font-display)', fontWeight: 700, fontSize: '1.08rem' }}>
+                        Maximum Resolution HD Thumbnail
+                      </div>
+                      <div style={{ fontSize: '0.84rem', color: 'var(--ink-secondary)', marginTop: 4 }}>
+                        Original crisp cover image (YouTube 1280×720 HD / Facebook HD / TikTok / Instagram) — saved privately with zero watermarks.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="spatial-cta sm"
+                      onClick={downloadHdThumbnail}
+                      disabled={thumbBusy}
+                    >
+                      {thumbBusy ? <Loader2 size={15} className="spin" /> : <Download size={15} />}
+                      <span>{thumbBusy ? 'Saving HD...' : 'Download HD Thumbnail'}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="format-grid">
+                    {activeOptions.map((opt) => {
+                      const isBusy = activeFormatId === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          className={`quality-card ${opt.recommended ? 'recommended' : ''}`}
+                          disabled={Boolean(activeFormatId)}
+                          onClick={() => startFormatDownload(opt)}
+                        >
+                          <div className="quality-top">
+                            <span className="quality-res">{opt.label}</span>
+                            <span className="ext-chip">
+                              {opt.fps ? `${opt.fps}fps · ` : ''}
+                              {opt.ext}
                             </span>
-                          ) : (
-                            <span style={{ color: 'var(--ink-muted)', fontWeight: 500 }}>
-                              Fast Save
-                            </span>
-                          )}
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                            {isBusy ? (
-                              <Loader2 size={14} className="spin" />
+                          </div>
+
+                          <div className="quality-meta">
+                            <span>{opt.badge}</span>
+                            <span style={{ fontFamily: 'var(--font-mono)' }}>{opt.size_text}</span>
+                          </div>
+
+                          <div className="quality-foot">
+                            {opt.recommended ? (
+                              <span className="best-tag">
+                                <Crown size={12} />
+                                BEST PICK
+                              </span>
                             ) : (
-                              <Download size={14} />
+                              <span style={{ color: 'var(--ink-muted)', fontWeight: 500 }}>
+                                Fast Save
+                              </span>
                             )}
-                            <span>{isBusy ? 'Working' : 'Save'}</span>
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                              {isBusy ? (
+                                <Loader2 size={14} className="spin" />
+                              ) : (
+                                <Download size={14} />
+                              )}
+                              <span>{isBusy ? 'Working' : 'Save'}</span>
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {job && (
                   <div className="job-panel">

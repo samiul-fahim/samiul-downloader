@@ -124,7 +124,7 @@ export const DEFAULT_PUBLIC_CONFIG = {
   show_feedback: true,
   show_coming_soon: true,
   announcement_text: '',
-  ga_measurement_id: '',
+  ga_measurement_id: 'G-X2M552J4RC',
   rating_summary: { average: 4.9, count: 0 },
 };
 
