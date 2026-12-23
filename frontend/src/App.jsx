@@ -42,7 +42,7 @@ import { detectPlatform, formatViews, isValidHttpUrl } from './utils/platform';
 import { BrandLogo, FacebookIcon, PlatformIcon } from './components/PlatformIcons';
 import AdminVault from './components/AdminVault';
 
-const THEME_KEY = 'samiul_dl_theme_v3';
+const THEME_KEY = 'samiul_dl_theme_v4';
 const SECRET_ADMIN_HASH = '#/samiul-admin';
 
 function injectGoogleAnalytics(gaId) {
@@ -68,9 +68,9 @@ function injectGoogleAnalytics(gaId) {
 export default function App() {
   const [theme, setTheme] = useState(() => {
     try {
-      return localStorage.getItem(THEME_KEY) || 'light';
+      return localStorage.getItem(THEME_KEY) || 'dark';
     } catch {
-      return 'light';
+      return 'dark';
     }
   });
 
@@ -80,21 +80,23 @@ export default function App() {
     () => window.location.hash === SECRET_ADMIN_HASH
   );
 
-  // Secret 5-tap logo counter
+  // Ephemeral signed handshake token (blocks external hotlinking of the backend API)
+  const sessionTokenRef = useRef('');
+  const analyzeAbortRef = useRef(null);
   const logoTapsRef = useRef({ count: 0, last: 0 });
 
   // Downloader state
   const [url, setUrl] = useState('');
-  const [placeholder, setPlaceholder] = useState('ভিডিওর লিংক এখানে পেস্ট করুন...');
+  const [placeholder, setPlaceholder] = useState('Paste video link here...');
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState('');
   const [media, setMedia] = useState(null);
   const [activeMode, setActiveMode] = useState('video');
 
-  // Download job progress state
+  // Job & Masked Blob download state
   const [job, setJob] = useState(null);
   const [activeFormatId, setActiveFormatId] = useState(null);
-  const autoTriggeredJobRef = useRef(null);
+  const blobUrlRef = useRef('');
   const pollTimerRef = useRef(null);
   const inputRef = useRef(null);
 
@@ -111,14 +113,12 @@ export default function App() {
   const [fbSent, setFbSent] = useState(false);
   const [fbError, setFbError] = useState('');
 
-  // Legal modal
   const [modal, setModal] = useState(null);
 
   const detectedPlatform = useMemo(() => detectPlatform(url), [url]);
   const urlIsValid = useMemo(() => isValidHttpUrl(url), [url]);
   const apiUrl = useCallback((path) => `${apiBase}${path}`, [apiBase]);
 
-  // Apply theme
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     try {
@@ -128,7 +128,6 @@ export default function App() {
     }
   }, [theme]);
 
-  // Hidden admin triggers: URL hash #/samiul-admin or keyboard Ctrl+Shift+A
   useEffect(() => {
     const onHash = () => setAdminOpen(window.location.hash === SECRET_ADMIN_HASH);
     const onKey = (e) => {
@@ -146,30 +145,63 @@ export default function App() {
     };
   }, []);
 
-  // Load dynamic public config silently (also silently warms up cloud server!)
-  const fetchPublicConfig = useCallback(async () => {
+  // Perform signed session handshake + fetch live config (also wakes cloud server silently)
+  const initSession = useCallback(async () => {
     try {
-      const res = await fetch(apiUrl('/api/public-config'));
-      if (!res.ok) return;
+      const res = await fetch(apiUrl('/api/s/init'), { method: 'POST' });
+      if (!res.ok) return '';
       const data = await res.json();
-      setPublicConfig((prev) => ({ ...prev, ...data }));
-      if (data.ga_measurement_id) {
-        injectGoogleAnalytics(data.ga_measurement_id);
+      if (data.session_token) {
+        sessionTokenRef.current = data.session_token;
       }
+      if (data.config) {
+        setPublicConfig((prev) => ({ ...prev, ...data.config }));
+        if (data.config.ga_measurement_id) {
+          injectGoogleAnalytics(data.config.ga_measurement_id);
+        }
+      }
+      return data.session_token || '';
     } catch {
-      // Silent fallback to defaults — never show technical errors to regular visitors
+      return '';
     }
   }, [apiUrl]);
 
   useEffect(() => {
-    fetchPublicConfig();
-  }, [fetchPublicConfig]);
+    initSession();
+  }, [initSession]);
 
   useEffect(() => {
     return () => {
       if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+      if (analyzeAbortRef.current) analyzeAbortRef.current.abort();
+      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
     };
   }, []);
+
+  // Helper that ensures a valid signed X-Client-Auth token and auto-retries once on 403 refresh
+  const authedFetch = useCallback(
+    async (path, options = {}) => {
+      let tok = sessionTokenRef.current;
+      if (!tok) {
+        tok = await initSession();
+      }
+      const doReq = (t) =>
+        fetch(apiUrl(path), {
+          ...options,
+          headers: {
+            ...(options.headers || {}),
+            ...(t ? { 'X-Client-Auth': t } : {}),
+          },
+        });
+      let res = await doReq(tok);
+      if (res.status === 403) {
+        tok = await initSession();
+        if (tok) res = await doReq(tok);
+      }
+      return res;
+    },
+    [apiUrl, initSession]
+  );
 
   const handleLogoClick = () => {
     const now = Date.now();
@@ -187,7 +219,62 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
-  const handlePasteAndReady = async () => {
+  const analyzeUrl = useCallback(
+    async (targetUrl) => {
+      const clean = (targetUrl ?? url).trim();
+      if (!isValidHttpUrl(clean)) {
+        setError('Please paste a valid link starting with https://');
+        return;
+      }
+
+      // Cleanly cancel any previous in-flight analysis or polling (fixes refresh/race bugs!)
+      if (analyzeAbortRef.current) analyzeAbortRef.current.abort();
+      if (pollTimerRef.current) {
+        clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+
+      const controller = new AbortController();
+      analyzeAbortRef.current = controller;
+
+      setError('');
+      setAnalyzing(true);
+      setJob(null);
+      setActiveFormatId(null);
+
+      try {
+        const res = await authedFetch('/api/analyze', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url: clean }),
+          signal: controller.signal,
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.detail || 'Could not process this link.');
+        }
+        if (controller.signal.aborted) return;
+        setMedia(data);
+        setActiveMode(data.formats?.video?.length ? 'video' : 'audio');
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        const msg = err?.message || 'Unable to analyze this link.';
+        if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
+          setError('Waking up studio servers — please try again in 20 seconds.');
+        } else {
+          setError(msg);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setAnalyzing(false);
+        }
+      }
+    },
+    [url, authedFetch]
+  );
+
+  // 1-Click Paste: ALWAYS replaces previous link & immediately auto-analyzes!
+  const handlePasteReplace = async () => {
     setError('');
     try {
       const text = await navigator.clipboard.readText();
@@ -196,66 +283,57 @@ export default function App() {
         setUrl(pasted);
         if (isValidHttpUrl(pasted)) {
           analyzeUrl(pasted);
+        } else {
+          inputRef.current?.focus();
         }
       }
     } catch {
-      setError('ইনপুট বক্সে ট্যাপ করে Ctrl+V বা Paste চাপুন।');
       inputRef.current?.focus();
+      inputRef.current?.select();
+      setError('Press Ctrl+V to paste — it replaces the old link automatically.');
     }
   };
 
-  const analyzeUrl = async (targetUrl) => {
-    const clean = (targetUrl ?? url).trim();
-    if (!isValidHttpUrl(clean)) {
-      setError('অনুগ্রহ করে একটি সঠিক ভিডিও লিংক দিন (https:// দিয়ে শুরু)।');
-      return;
-    }
+  // Masked Blob Download: User NEVER sees any external backend URL in browser download manager!
+  const saveMaskedBlob = useCallback(
+    async (jobId, jobToken, filename) => {
+      try {
+        setJob((prev) =>
+          prev ? { ...prev, stage: 'Saving privately to your device...', progress: 99 } : prev
+        );
+        const res = await authedFetch(`/api/files/${jobId}`, {
+          headers: { 'X-Job-Token': jobToken },
+        });
+        if (!res.ok) throw new Error('File transfer expired. Click the quality card again.');
 
-    if (pollTimerRef.current) {
-      clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
+        const blob = await res.blob();
+        if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+        const localBlobUrl = URL.createObjectURL(blob);
+        blobUrlRef.current = localBlobUrl;
 
-    setError('');
-    setAnalyzing(true);
-    setJob(null);
-    setActiveFormatId(null);
+        const a = document.createElement('a');
+        a.href = localBlobUrl;
+        a.download = filename || 'Video (Samiul Downloader).mp4';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
 
-    try {
-      const res = await fetch(apiUrl('/api/analyze'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: clean }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.detail || 'এই লিংকটি প্রসেস করা যাচ্ছে না।');
+        setJob((prev) =>
+          prev
+            ? {
+                ...prev,
+                status: 'saved',
+                stage: 'Saved to your device!',
+                progress: 100,
+                blobUrl: localBlobUrl,
+              }
+            : prev
+        );
+      } catch (err) {
+        setError(err?.message || 'Could not save file. Please click again.');
       }
-      setMedia(data);
-      setActiveMode(data.formats?.video?.length ? 'video' : 'audio');
-    } catch (err) {
-      const msg = err?.message || 'লিংকটি প্রসেস করতে সমস্যা হয়েছে।';
-      if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) {
-        setError('সার্ভার প্রস্তুত হচ্ছে—অনুগ্রহ করে ২০ সেকেন্ড পর আবার চেষ্টা করুন।');
-      } else {
-        setError(msg);
-      }
-    } finally {
-      setAnalyzing(false);
-    }
-  };
-
-  const triggerFileDownload = useCallback(
-    (downloadPath, filename) => {
-      const link = document.createElement('a');
-      link.href = apiUrl(downloadPath);
-      if (filename) link.download = filename;
-      link.rel = 'noopener noreferrer';
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
     },
-    [apiUrl]
+    [authedFetch]
   );
 
   const startFormatDownload = async (option) => {
@@ -267,16 +345,15 @@ export default function App() {
 
     setError('');
     setActiveFormatId(option.id);
-    autoTriggeredJobRef.current = null;
     setJob({
       status: 'queued',
-      stage: 'Preparing your high-quality file...',
+      stage: 'Preparing studio-quality stream...',
       progress: 5,
       optionLabel: `${option.label} ${option.ext}`,
     });
 
     try {
-      const res = await fetch(apiUrl('/api/download'), {
+      const res = await authedFetch('/api/download', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -285,48 +362,48 @@ export default function App() {
           height: option.height || null,
           bitrate: option.bitrate ?? 320,
           ext: (option.ext || 'mp4').toLowerCase(),
+          platform: media.platform || 'Media',
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || 'ডাউনলোড শুরু করা যায়নি।');
+      if (!res.ok) throw new Error(data.detail || 'Could not start download.');
 
       const jobId = data.job_id;
       const jobToken = data.token;
+      let triggered = false;
 
       const poll = async () => {
         try {
-          const jr = await fetch(apiUrl(`/api/jobs/${jobId}`), {
-            headers: jobToken ? { 'X-Job-Token': jobToken } : {},
+          const jr = await authedFetch(`/api/jobs/${jobId}`, {
+            headers: { 'X-Job-Token': jobToken },
           });
           if (!jr.ok) return;
-          const statusData = await jr.json();
-          setJob((prev) => ({ ...prev, ...statusData }));
+          const st = await jr.json();
+          setJob((prev) => ({ ...prev, ...st }));
 
-          if (statusData.status === 'ready') {
+          if (st.status === 'ready' && !triggered) {
+            triggered = true;
             clearInterval(pollTimerRef.current);
             pollTimerRef.current = null;
             setActiveFormatId(null);
-            if (autoTriggeredJobRef.current !== jobId && statusData.download_url) {
-              autoTriggeredJobRef.current = jobId;
-              triggerFileDownload(statusData.download_url, statusData.filename);
-            }
-          } else if (statusData.status === 'error') {
+            await saveMaskedBlob(jobId, jobToken, st.filename);
+          } else if (st.status === 'error') {
             clearInterval(pollTimerRef.current);
             pollTimerRef.current = null;
             setActiveFormatId(null);
-            setError(statusData.error || 'ডাউনলোড সম্পন্ন করা যায়নি।');
+            setError(st.error || 'Download could not be completed.');
           }
         } catch {
-          // wait for next tick
+          // wait for next poll tick
         }
       };
 
       poll();
-      pollTimerRef.current = setInterval(poll, 1100);
+      pollTimerRef.current = setInterval(poll, 1000);
     } catch (err) {
       setActiveFormatId(null);
       setJob(null);
-      setError(err?.message || 'ডাউনলোড শুরু করতে সমস্যা হয়েছে।');
+      setError(err?.message || 'Failed to start download.');
     }
   };
 
@@ -343,24 +420,24 @@ export default function App() {
   const handleFeedbackSubmit = async (e) => {
     e.preventDefault();
     if (!fbMessage.trim() || fbMessage.trim().length < 3) {
-      setFbError('অন্তত ৩ অক্ষরের একটি মতামত লিখুন।');
+      setFbError('Please write a short feedback message.');
       return;
     }
     setFbError('');
     setFbSending(true);
     try {
-      const res = await fetch(apiUrl('/api/feedback'), {
+      const res = await authedFetch('/api/feedback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          name: fbName.trim() || 'Guest User',
+          name: fbName.trim() || 'Guest',
           rating: fbRating,
           category: fbCategory,
           message: fbMessage.trim(),
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || 'সাবমিট করা যায়নি।');
+      if (!res.ok) throw new Error(data.detail || 'Could not submit feedback.');
       if (data.rating_summary) {
         setPublicConfig((prev) => ({ ...prev, rating_summary: data.rating_summary }));
       }
@@ -369,19 +446,19 @@ export default function App() {
       setFbName('');
       setTimeout(() => setFbSent(false), 5000);
     } catch (err) {
-      setFbError(err.message || 'ফিডব্যাক পাঠানো যায়নি।');
+      setFbError(err.message || 'Feedback failed to send.');
     } finally {
       setFbSending(false);
     }
   };
 
-  // Hidden Admin View (Completely isolated from public DOM)
+  // Hidden Admin Vault View
   if (adminOpen) {
     return (
       <AdminVault
         apiBase={apiBase}
         onApiBaseChange={(next) => setApiBase(next)}
-        onConfigRefresh={fetchPublicConfig}
+        onConfigRefresh={initSession}
         onClose={() => {
           window.location.hash = '';
           setAdminOpen(false);
@@ -395,13 +472,20 @@ export default function App() {
   const ratingCount = publicConfig.rating_summary?.count ?? 0;
 
   return (
-    <div>
-      {/* Optional Top Announcement (Admin controlled) */}
+    <div className="app-wrap">
+      {/* Architectural Spatial Backdrop */}
+      <div className="spatial-backdrop" aria-hidden="true">
+        <div className="spatial-grid" />
+        <div className="spotlight spotlight-cobalt" />
+        <div className="spotlight spotlight-emerald" />
+      </div>
+
+      {/* Optional Announcement Ribbon */}
       {publicConfig.announcement_text && (
         <div className="announcement-bar">{publicConfig.announcement_text}</div>
       )}
 
-      {/* Sticky Header — Zero Technical Clutter */}
+      {/* Floating Glass Navbar */}
       <header className="header">
         <div className="container header-inner">
           <button
@@ -411,7 +495,7 @@ export default function App() {
             aria-label={BRAND.fullName}
           >
             <span className="brand-logo-wrap">
-              <BrandLogo size={40} />
+              <BrandLogo size={38} />
             </span>
             <span>
               <span className="brand-wordmark">{BRAND.wordmark}</span>
@@ -434,8 +518,8 @@ export default function App() {
               </a>
             )}
             {publicConfig.show_coming_soon && (
-              <a href="#coming-soon" className="nav-link highlight">
-                Studio v2.0 ✨
+              <a href="#coming-soon" className="nav-link soon">
+                Studio v2.0
               </a>
             )}
           </nav>
@@ -445,70 +529,50 @@ export default function App() {
               href={BRAND.creator.facebook}
               target="_blank"
               rel="noopener noreferrer"
-              className="fb-nav-pill"
-              aria-label="Follow Samiul Fahim on Facebook"
+              className="glass-pill-btn fb"
+              aria-label="Samiul Fahim on Facebook"
             >
-              <FacebookIcon size={17} />
+              <FacebookIcon size={16} />
               <span>Facebook</span>
             </a>
 
             <button
               type="button"
-              className="theme-btn"
-              onClick={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
-              title={theme === 'light' ? 'Switch to Dark Mode' : 'Switch to Light Mode'}
+              className="icon-circle"
+              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
+              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
               aria-label="Toggle color theme"
             >
-              {theme === 'light' ? <Moon size={18} /> : <Sun size={18} />}
+              {theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
             </button>
           </div>
         </div>
       </header>
 
-      {/* Hero Section with 3D Floating Cards */}
-      <section className="hero-wrap">
-        <div className="hero-floaters" aria-hidden="true">
-          <div className="floater floater-1">
-            <Film size={16} color="#C52FCD" />
-            <span>4K UHD · 60fps</span>
-          </div>
-          <div className="floater floater-2">
-            <Sparkles size={16} color="#00B8D4" />
-            <span>TikTok No Watermark</span>
-          </div>
-          <div className="floater floater-3">
-            <Music size={16} color="#FF7171" />
-            <span>320 kbps Studio MP3</span>
-          </div>
-          <div className="floater floater-4">
-            <ShieldCheck size={16} color="#10B981" />
-            <span>100% Zero-Leak</span>
-          </div>
-        </div>
-
-        <div className="container hero-content">
+      <main className="container">
+        {/* Hero Section (Bilingual English + Bangla) */}
+        <section className="hero">
           <div className="hero-badge">
-            <Zap size={15} />
-            <span>বাংলাদেশের #১ ফ্রি ও বিজ্ঞাপনমুক্ত 4K ভিডিও ডাউনলোডার</span>
+            <Sparkles size={14} />
+            <span>Bangladesh&apos;s #1 Free 4K Downloader · সম্পূর্ণ বিজ্ঞাপনমুক্ত</span>
           </div>
 
           <h1 className="hero-title">
-            যেকোনো প্ল্যাটফর্মের ভিডিও ডাউনলোড করুন{' '}
-            <span className="hero-title-grad">সর্বোচ্চ 4K কোয়ালিটিতে!</span>
+            Download Any Video in <span className="hero-grad">4K Ultra HD.</span>
           </h1>
 
           <p className="hero-sub">
-            YouTube 4K, Facebook HD, TikTok ওয়াটারমার্ক ছাড়া, Instagram Reels ও Pinterest — মাত্র
-            ১ ক্লিকে পেস্ট করুন আর সুপার-ফাস্ট সেভ করুন। কোনো বিজ্ঞাপন নেই, কোনো লগইন নেই!
+            Save YouTube Videos &amp; Shorts, Facebook Reels, TikTok (No Watermark), Instagram &amp;
+            Pinterest — <span style={{ fontFamily: 'var(--font-bn)' }}>১ ক্লিকে পেস্ট করুন, সেরা কোয়ালিটিতে আনলিমিটেড সেভ করুন।</span>
           </p>
 
-          {/* 4px Rainbow Gradient Framed Downloader Workspace */}
-          <div className="rainbow-frame">
-            <div className="workspace-card">
-              <div className="workspace-top">
-                <span className="workspace-hint">
-                  <Sparkles size={16} color="#EE45AB" />
-                  <span>Paste চাপলেই অটো অ্যানালাইজ হয়ে যাবে — কম ক্লিকে সেরা স্পিড</span>
+          {/* Nested Spatial Prompt Console */}
+          <div className="console-shell">
+            <div className="console-card">
+              <div className="console-top">
+                <span className="console-label">
+                  <Zap size={15} color="#10B981" />
+                  <span>Paste any link — auto-replaces old URL &amp; analyzes instantly</span>
                 </span>
 
                 {detectedPlatform ? (
@@ -526,7 +590,7 @@ export default function App() {
                 ) : (
                   <span className="tag-pill">
                     <Lock size={11} />
-                    Private &amp; Secure
+                    Private Transfer
                   </span>
                 )}
               </div>
@@ -538,13 +602,23 @@ export default function App() {
                   analyzeUrl(url);
                 }}
               >
-                <div className="input-box">
-                  <Link2 size={19} color="#8B5CF6" style={{ flexShrink: 0 }} />
+                <div className="input-well">
+                  <Link2 size={18} color="#06B6D4" style={{ flexShrink: 0 }} />
                   <input
                     ref={inputRef}
                     type="url"
                     className="url-input"
                     value={url}
+                    onFocus={(e) => e.target.select()}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData.getData('text')?.trim();
+                      if (pasted && isValidHttpUrl(pasted)) {
+                        e.preventDefault();
+                        setUrl(pasted);
+                        setError('');
+                        analyzeUrl(pasted);
+                      }
+                    }}
                     onChange={(e) => {
                       setUrl(e.target.value);
                       if (error) setError('');
@@ -554,56 +628,65 @@ export default function App() {
                     autoComplete="off"
                     spellCheck="false"
                   />
-                  {url ? (
+
+                  <div className="input-actions">
+                    {url && (
+                      <button
+                        type="button"
+                        className="well-btn clear"
+                        onClick={() => {
+                          setUrl('');
+                          setError('');
+                          inputRef.current?.focus();
+                        }}
+                        title="Clear URL"
+                        aria-label="Clear URL"
+                      >
+                        <X size={15} />
+                      </button>
+                    )}
                     <button
                       type="button"
-                      className="paste-chip"
-                      onClick={() => {
-                        setUrl('');
-                        setError('');
-                        inputRef.current?.focus();
-                      }}
-                      title="Clear"
+                      className="well-btn"
+                      onClick={handlePasteReplace}
+                      title="Paste new link and auto-analyze"
                     >
-                      <X size={15} />
+                      <Clipboard size={14} />
+                      <span>{url ? 'Paste New' : 'Paste'}</span>
                     </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="paste-chip"
-                      onClick={handlePasteAndReady}
-                    >
-                      <Clipboard size={15} />
-                      <span>Paste</span>
-                    </button>
-                  )}
+                  </div>
                 </div>
 
                 <button
                   type="submit"
-                  className="glossy-cta"
+                  className="spatial-cta"
                   disabled={analyzing || !urlIsValid}
                 >
                   {analyzing ? (
                     <>
-                      <Loader2 size={19} className="spin" />
-                      <span>খোঁজা হচ্ছে...</span>
+                      <Loader2 size={18} className="spin" />
+                      <span>Analyzing...</span>
                     </>
                   ) : (
                     <>
-                      <span>ডাউনলোড করুন</span>
-                      <ArrowRight size={19} />
+                      <span>Download</span>
+                      <ArrowRight size={18} />
                     </>
                   )}
                 </button>
               </form>
 
-              <div className="workspace-trust">
-                <span className="trust-pill">
-                  <ShieldCheck size={16} color="#10B981" />
-                  <span>কোনো ডাটা সংরক্ষণ করা হয় না · সম্পূর্ণ নিরাপদ</span>
+              <div className="console-chips">
+                <div className="chip-row">
+                  <span className="micro-chip">4K &amp; Shorts</span>
+                  <span className="micro-chip">No Watermark</span>
+                  <span className="micro-chip">320kbps MP3</span>
+                  <span className="micro-chip">Zero Ads</span>
+                </div>
+                <span style={{ fontSize: '0.76rem', color: 'var(--ink-muted)' }}>
+                  <ShieldCheck size={13} style={{ verticalAlign: -2, marginRight: 4 }} color="#10B981" />
+                  100% Zero-Log Privacy
                 </span>
-                <span>অনুমোদিত ও ব্যক্তিগত ব্যবহারের জন্য</span>
               </div>
 
               {error && (
@@ -641,9 +724,9 @@ export default function App() {
                 <div className="media-info">
                   <div>
                     <div className="media-badges">
-                      <span className="tag-pill grad">{media.platform}</span>
+                      <span className="tag-pill accent">{media.platform}</span>
                       {media.no_watermark && (
-                        <span className="tag-pill grad">✓ No Watermark</span>
+                        <span className="tag-pill accent">✓ No Watermark</span>
                       )}
                       {media.formats?.video?.[0]?.label && (
                         <span className="tag-pill">Max {media.formats.video[0].label}</span>
@@ -682,8 +765,8 @@ export default function App() {
                       className={`seg-btn ${activeMode === 'video' ? 'active' : ''}`}
                       onClick={() => setActiveMode('video')}
                     >
-                      <Film size={16} />
-                      <span>Video (4K / HD MP4)</span>
+                      <Film size={15} />
+                      <span>Video · MP4</span>
                     </button>
                     <button
                       type="button"
@@ -692,13 +775,13 @@ export default function App() {
                       className={`seg-btn ${activeMode === 'audio' ? 'active' : ''}`}
                       onClick={() => setActiveMode('audio')}
                     >
-                      <Music size={16} />
-                      <span>Audio (MP3 / M4A)</span>
+                      <Music size={15} />
+                      <span>Audio · MP3 / M4A</span>
                     </button>
                   </div>
 
-                  <span style={{ fontSize: '0.84rem', color: 'var(--ink-muted)', fontWeight: 600 }}>
-                    যেকোনো কোয়ালিটিতে ক্লিক করলেই সেভ শুরু হবে
+                  <span style={{ fontSize: '0.82rem', color: 'var(--ink-muted)', fontWeight: 600 }}>
+                    Tap any quality card to save immediately
                   </span>
                 </div>
 
@@ -729,8 +812,8 @@ export default function App() {
                         <div className="quality-foot">
                           {opt.recommended ? (
                             <span className="best-tag">
-                              <Crown size={13} />
-                              BEST QUALITY
+                              <Crown size={12} />
+                              BEST PICK
                             </span>
                           ) : (
                             <span style={{ color: 'var(--ink-muted)', fontWeight: 500 }}>
@@ -739,11 +822,11 @@ export default function App() {
                           )}
                           <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                             {isBusy ? (
-                              <Loader2 size={15} className="spin" />
+                              <Loader2 size={14} className="spin" />
                             ) : (
-                              <Download size={15} />
+                              <Download size={14} />
                             )}
-                            <span>{isBusy ? 'Preparing' : 'Save'}</span>
+                            <span>{isBusy ? 'Working' : 'Save'}</span>
                           </span>
                         </div>
                       </button>
@@ -755,16 +838,16 @@ export default function App() {
                   <div className="job-panel">
                     <div className="job-head">
                       <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-                        {job.status === 'ready' ? (
+                        {job.status === 'saved' || job.status === 'ready' ? (
                           <CheckCircle2 size={18} color="#10B981" />
                         ) : job.status === 'error' ? (
                           <AlertCircle size={18} color="#EF4444" />
                         ) : (
-                          <Loader2 size={18} className="spin" color="#EE45AB" />
+                          <Loader2 size={18} className="spin" color="#06B6D4" />
                         )}
                         <span>{job.stage}</span>
                       </span>
-                      <span style={{ fontFamily: 'var(--font-mono)', color: '#EE45AB' }}>
+                      <span style={{ fontFamily: 'var(--font-mono)', color: '#10B981' }}>
                         {Math.round(job.progress || 0)}%
                       </span>
                     </div>
@@ -791,15 +874,15 @@ export default function App() {
                         )}
                       </div>
 
-                      {job.status === 'ready' && job.download_url && (
-                        <button
-                          type="button"
-                          className="glossy-cta sm"
-                          onClick={() => triggerFileDownload(job.download_url, job.filename)}
+                      {job.blobUrl && (
+                        <a
+                          href={job.blobUrl}
+                          download={job.filename || 'Video (Samiul Downloader).mp4'}
+                          className="spatial-cta sm"
                         >
                           <Download size={15} />
                           <span>Save Again</span>
-                        </button>
+                        </a>
                       )}
                     </div>
                   </div>
@@ -808,72 +891,36 @@ export default function App() {
             </div>
           )}
 
-          {/* Impact Metrics Bar (Programming Hero 4px Gradient Frame) */}
-          <div className="impact-frame">
-            <div className="impact-grid">
-              <div className="impact-item">
-                <div className="impact-num grad-cyan">4K UHD</div>
-                <div className="impact-label">সর্বোচ্চ ৬০fps কোয়ালিটি</div>
-              </div>
-              <div className="impact-item">
-                <div className="impact-num grad-peach">No Watermark</div>
-                <div className="impact-label">ক্লিন TikTok ও Reels</div>
-              </div>
-              <div className="impact-item">
-                <div className="impact-num grad-magenta">0 Ads</div>
-                <div className="impact-label">আজীবন বিজ্ঞাপনমুক্ত</div>
-              </div>
-              <div className="impact-item">
-                <div className="impact-num grad-emerald">{ratingAvg} ★</div>
-                <div className="impact-label">ইউজার রেটিং ও বিশ্বাস</div>
-              </div>
+          {/* Dark Bento KPI Strip */}
+          <div className="kpi-bento">
+            <div className="kpi-card">
+              <div className="kpi-num">4K · 60fps</div>
+              <div className="kpi-label">True Studio Resolution</div>
             </div>
-          </div>
-        </div>
-      </section>
-
-      <main className="container">
-        {/* 4-Step Pastel 3D Cards */}
-        <section className="section">
-          <div className="section-center">
-            <span className="section-kicker">SUPER SIMPLE · ZERO CONFUSION</span>
-            <h2 className="section-title">কেন সবাই সামিউল ডাউনলোডার বেছে নিচ্ছে?</h2>
-            <p className="section-sub">
-              কম ক্লিক, দারুণ স্পিড, আর একদম ক্লিন অভিজ্ঞতা — মোবাইল কিংবা পিসি, সব জায়গায় সমান স্মুথ।
-            </p>
-          </div>
-
-          <div className="steps-4-grid">
-            <div className="step-3d-card s1">
-              <div className="step-num-big">01</div>
-              <h3>১ ক্লিকে পেস্ট ও স্ক্যান</h3>
-              <p>Paste বাটনে চাপলেই লিংক অটোমেটিক স্ক্যান হয়ে সব কোয়ালিটি চোখের সামনে চলে আসবে।</p>
+            <div className="kpi-card">
+              <div className="kpi-num">No Watermark</div>
+              <div className="kpi-label">Clean TikTok &amp; Reels</div>
             </div>
-            <div className="step-3d-card s2">
-              <div className="step-num-big">02</div>
-              <h3>সত্যিকারের 4K ও HD</h3>
-              <p>যেকোনো ভিডিওর সর্বোচ্চ রেজোলিউশন (4K, 2K, 1080p) ও ক্রিস্টাল ক্লিয়ার অডিও।</p>
+            <div className="kpi-card">
+              <div className="kpi-num">Unlimited</div>
+              <div className="kpi-label">Zero Ads · 100% Free</div>
             </div>
-            <div className="step-3d-card s3">
-              <div className="step-num-big">03</div>
-              <h3>ওয়াটারমার্ক ছাড়াই TikTok</h3>
-              <p>TikTok, Facebook Reels, Instagram ও Pinterest ভিডিও সেভ করুন একদম ক্লিন।</p>
-            </div>
-            <div className="step-3d-card s4">
-              <div className="step-num-big">04</div>
-              <h3>১০০% প্রাইভেসি গ্যারান্টি</h3>
-              <p>কোনো অ্যাকাউন্ট বা পার্সোনাল ডাটা নেওয়া হয় না—ফাইল অটোমেটিক ডিলিট হয়ে যায়।</p>
+            <div className="kpi-card">
+              <div className="kpi-num">{ratingAvg} ★</div>
+              <div className="kpi-label">Trusted Creator Rating</div>
             </div>
           </div>
         </section>
 
-        {/* 12+ Supported Platforms with Official Vector Icons */}
+        {/* Supported Platforms (12+ Official Icons) */}
         <section className="section" id="platforms">
-          <div className="section-center">
-            <span className="section-kicker">ALL-ROUNDER PLATFORM SUPPORT</span>
-            <h2 className="section-title">সব জনপ্রিয় প্ল্যাটফর্ম এক জায়গায়</h2>
+          <div className="section-head">
+            <div>
+              <span className="section-kicker">ALL-IN-ONE PLATFORM ENGINE</span>
+              <h2 className="section-title">12+ Major Platforms Supported</h2>
+            </div>
             <p className="section-sub">
-              যেকোনো প্ল্যাটফর্মে ট্যাপ করে এখনই লিংক পেস্ট করুন — Pinterest, TikTok, Facebook, YouTube সহ আরও অনেক কিছু!
+              Tap any platform to test immediately — YouTube Shorts &amp; Long Videos, Facebook, TikTok, Instagram, Pinterest &amp; more.
             </p>
           </div>
 
@@ -890,7 +937,7 @@ export default function App() {
                 }}
               >
                 <span className="platform-icon-box" style={{ backgroundColor: p.color }}>
-                  <PlatformIcon id={p.id} size={21} />
+                  <PlatformIcon id={p.id} size={20} />
                 </span>
                 <div>
                   <div className="platform-name">{p.name}</div>
@@ -901,125 +948,132 @@ export default function App() {
           </div>
         </section>
 
-        {/* 100% Zero-Leak Security Architecture */}
+        {/* Zero-Leak Privacy & Security Bento */}
         <section className="section" id="security">
-          <div className="section-center">
-            <span className="section-kicker">BANK-GRADE PRIVACY</span>
-            <h2 className="section-title">১০০% নিরাপদ — কোনো ডাটা লিক হবে না</h2>
+          <div className="section-head">
+            <div>
+              <span className="section-kicker">ZERO-LEAK SECURITY</span>
+              <h2 className="section-title">100% Private. Zero Data Leaks.</h2>
+            </div>
             <p className="section-sub">
-              আপনার প্রাইভেসি আমাদের সর্বোচ্চ অগ্রাধিকার। কোনো স্প্যাম পপআপ, ম্যালওয়্যার বা গোপন ট্র্যাকিং নেই।
+              No popups, no account login, no stored links — built with encrypted session isolation.
             </p>
           </div>
 
-          <div className="security-grid">
-            <div className="sec-card">
-              <div className="sec-icon">
-                <EyeOff size={21} />
+          <div className="bento-4">
+            <div className="bento-card">
+              <div className="bento-icon">
+                <EyeOff size={20} />
               </div>
-              <h3>Zero-Log নীতি</h3>
-              <p>আপনার দেওয়া কোনো ভিডিও লিংক বা আইপি কখনো সংরক্ষণ বা শেয়ার করা হয় না।</p>
+              <h3>Zero-Log Privacy</h3>
+              <p>Your submitted links and IP addresses are never logged or shared with anyone.</p>
             </div>
-            <div className="sec-card">
-              <div className="sec-icon">
-                <KeyRound size={21} />
+            <div className="bento-card">
+              <div className="bento-icon">
+                <KeyRound size={20} />
               </div>
-              <h3>প্রাইভেট সেশন টোকেন</h3>
-              <p>প্রতিটি ডাউনলোড একটি এনক্রিপ্টেড ওয়ান-টাইম টোকেন দিয়ে সুরক্ষিত থাকে।</p>
+              <h3>Token-Locked Streams</h3>
+              <p>Every download uses a private cryptographic session token locked exclusively to you.</p>
             </div>
-            <div className="sec-card">
-              <div className="sec-icon">
-                <Flame size={21} />
+            <div className="bento-card">
+              <div className="bento-icon">
+                <Flame size={20} />
               </div>
-              <h3>অটো-ডিলিট সিস্টেম</h3>
-              <p>ডাউনলোড শেষ হলেই অস্থায়ী ফাইল স্বয়ংক্রিয়ভাবে সম্পূর্ণ মুছে ফেলা হয়।</p>
+              <h3>Auto-Purge Cleanup</h3>
+              <p>Processed files exist only briefly and are permanently shredded automatically.</p>
             </div>
-            <div className="sec-card">
-              <div className="sec-icon">
-                <Lock size={21} />
+            <div className="bento-card">
+              <div className="bento-icon">
+                <Lock size={20} />
               </div>
-              <h3>এনক্রিপ্টেড HTTPS</h3>
-              <p>শুরু থেকে শেষ পর্যন্ত সম্পূর্ণ এনক্রিপ্টেড কানেকশনে সরাসরি আপনার ডিভাইসে সেভ হয়।</p>
+              <h3>Clean Direct Save</h3>
+              <p>Zero redirect traps or fake buttons — clean encrypted transfer directly to your device.</p>
             </div>
           </div>
         </section>
 
-        {/* Heartfelt Bengali Donation / Support Section (Admin Controllable!) */}
+        {/* Heartfelt Bilingual Donation / Support Section (Admin Controllable) */}
         {publicConfig.show_donation && (
           <section className="section" id="support">
-            <div className="donation-frame">
-              <div className="donation-box">
-                <div>
-                  <span className="donation-pill">
-                    <Heart size={15} fill="#E2136E" color="#E2136E" />
-                    <span>সাপোর্ট করুন · সম্পূর্ণ ঐচ্ছিক</span>
-                  </span>
-                  <h2 className="donation-title">{publicConfig.donation_title}</h2>
-                  <p className="donation-msg">{publicConfig.donation_message}</p>
-                </div>
+            <div className="donation-card">
+              <div>
+                <span className="donation-pill">
+                  <Heart size={14} fill="currentColor" />
+                  <span>Support the Creator · সম্পূর্ণ ঐচ্ছিক</span>
+                </span>
+                <h2 className="donation-title">{publicConfig.donation_title}</h2>
+                <p className="donation-msg">{publicConfig.donation_message}</p>
+              </div>
 
-                <div className="pay-list">
-                  {(publicConfig.donation_methods || []).map((m) => (
-                    <div key={m.id} className="pay-card">
-                      <div className="pay-left">
-                        <span className="pay-dot" style={{ backgroundColor: m.color || '#E2136E' }} />
-                        <div>
-                          <div className="pay-label">{m.label}</div>
-                          <div className="pay-num">{m.number}</div>
-                          {m.note && <div className="pay-note">{m.note}</div>}
-                        </div>
+              <div className="pay-list">
+                {(publicConfig.donation_methods || []).map((m) => (
+                  <div key={m.id} className="pay-card">
+                    <div className="pay-left">
+                      <span className="pay-bar" style={{ backgroundColor: m.color || '#10B981' }} />
+                      <div>
+                        <div className="pay-label">{m.label}</div>
+                        <div className="pay-num">{m.number}</div>
+                        {m.note && <div className="pay-note">{m.note}</div>}
                       </div>
-                      <button
-                        type="button"
-                        className={`copy-btn ${copiedId === m.id ? 'copied' : ''}`}
-                        onClick={() => handleCopyNumber(m.id, m.number)}
-                      >
-                        {copiedId === m.id ? (
-                          <>
-                            <Check size={14} />
-                            <span>কপি হয়েছে</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy size={14} />
-                            <span>কপি করুন</span>
-                          </>
-                        )}
-                      </button>
                     </div>
-                  ))}
-                </div>
+                    <button
+                      type="button"
+                      className={`copy-btn ${copiedId === m.id ? 'copied' : ''}`}
+                      onClick={() => handleCopyNumber(m.id, m.number)}
+                    >
+                      {copiedId === m.id ? (
+                        <>
+                          <Check size={14} />
+                          <span>Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy size={14} />
+                          <span>Copy</span>
+                        </>
+                      )}
+                    </button>
+                  </div>
+                ))}
               </div>
             </div>
           </section>
         )}
 
-        {/* Interactive 5-Star Rating & Feedback Section */}
+        {/* Interactive 5-Star Rating & Feedback */}
         {publicConfig.show_feedback && (
           <section className="section" id="feedback">
             <div className="feedback-card">
               <div className="star-summary-box">
-                <span className="section-kicker">USER RATING &amp; FEEDBACK</span>
+                <span className="section-kicker">COMMUNITY RATING</span>
                 <div className="star-big-num">{ratingAvg}</div>
                 <div className="star-row-display" aria-label={`Rated ${ratingAvg} out of 5`}>
                   {[1, 2, 3, 4, 5].map((n) => (
-                    <Star key={n} size={22} fill="#F59E0B" color="#F59E0B" />
+                    <Star key={n} size={20} fill="#F59E0B" color="#F59E0B" />
                   ))}
                 </div>
-                <div style={{ fontWeight: 700, fontSize: '0.92rem', marginBottom: 8 }}>
+                <div style={{ fontWeight: 700, fontSize: '0.9rem', marginBottom: 8 }}>
                   {ratingCount > 0
-                    ? `${ratingCount}+ রিভিউ থেকে প্রাপ্ত রেটিং`
-                    : 'বাংলাদেশের ক্রিয়েটরদের ভালোবাসা'}
+                    ? `Based on ${ratingCount}+ user reviews`
+                    : 'Loved by creators across Bangladesh'}
                 </div>
-                <p style={{ margin: 0, fontSize: '0.86rem', color: 'var(--ink-secondary)' }}>
-                  কোনো নতুন ফিচার চান বা কোনো জায়গায় আরও উন্নতি দেখতে চান? আমাদের জানান—আপনার
-                  মতামতই আমাদের সবচেয়ে বড় শক্তি!
+                <p
+                  style={{
+                    margin: 0,
+                    fontSize: '0.84rem',
+                    color: 'var(--ink-secondary)',
+                    fontFamily: 'var(--font-bn)',
+                  }}
+                >
+                  কোনো নতুন ফিচার বা উন্নতি চাইলে আমাদের জানান — আপনার ফিডব্যাক সরাসরি সামিউল
+                  ফাহিমের কাছে পৌঁছাবে!
                 </p>
               </div>
 
               <form className="fb-form" onSubmit={handleFeedbackSubmit}>
                 <div>
-                  <div style={{ fontWeight: 700, fontSize: '0.88rem', marginBottom: 6 }}>
-                    আপনার রেটিং দিন:
+                  <div style={{ fontWeight: 700, fontSize: '0.86rem', marginBottom: 6 }}>
+                    Rate Your Experience:
                   </div>
                   <div className="star-picker">
                     {[1, 2, 3, 4, 5].map((n) => {
@@ -1035,9 +1089,9 @@ export default function App() {
                           aria-label={`Rate ${n} stars`}
                         >
                           <Star
-                            size={28}
+                            size={26}
                             fill={active ? '#F59E0B' : 'none'}
-                            color={active ? '#F59E0B' : '#94A3B8'}
+                            color={active ? '#F59E0B' : '#64748B'}
                           />
                         </button>
                       );
@@ -1049,7 +1103,7 @@ export default function App() {
                 </div>
 
                 <div className="cat-chips">
-                  {['4K Quality', 'Speed ⚡', 'New Feature ✨', 'Design 🎨', 'Bug Fix'].map((c) => (
+                  {['4K Quality', 'Speed', 'New Feature', 'Design', 'Bug Fix'].map((c) => (
                     <button
                       key={c}
                       type="button"
@@ -1066,7 +1120,7 @@ export default function App() {
                   className="fb-input"
                   value={fbName}
                   onChange={(e) => setFbName(e.target.value)}
-                  placeholder="আপনার নাম (ঐচ্ছিক)"
+                  placeholder="Your name (optional)"
                   maxLength={60}
                 />
 
@@ -1075,91 +1129,90 @@ export default function App() {
                   className="fb-textarea"
                   value={fbMessage}
                   onChange={(e) => setFbMessage(e.target.value)}
-                  placeholder="আপনার অভিজ্ঞতা বা নতুন কোনো আইডিয়া লিখুন..."
+                  placeholder="Share your feedback or feature request..."
                   required
                 />
 
-                {fbError && <div style={{ color: '#EF4444', fontSize: '0.85rem', fontWeight: 600 }}>{fbError}</div>}
+                {fbError && (
+                  <div style={{ color: '#F87171', fontSize: '0.84rem', fontWeight: 600 }}>
+                    {fbError}
+                  </div>
+                )}
                 {fbSent && (
                   <div style={{ color: '#10B981', fontSize: '0.88rem', fontWeight: 700 }}>
-                    ধন্যবাদ! আপনার মূল্যবান রেটিং ও ফিডব্যাক সফলভাবে জমা হয়েছে ❤️
+                    Thank you! Your rating &amp; feedback has been received ❤️
                   </div>
                 )}
 
-                <button type="submit" className="glossy-cta sm" disabled={fbSending}>
+                <button type="submit" className="spatial-cta sm" disabled={fbSending}>
                   <Send size={15} />
-                  <span>{fbSending ? 'পাঠানো হচ্ছে...' : 'ফিডব্যাক পাঠান'}</span>
+                  <span>{fbSending ? 'Sending...' : 'Submit Feedback'}</span>
                 </button>
               </form>
             </div>
           </section>
         )}
-      </main>
 
-      {/* Cosmic Violet Coming Soon Monolith (Overlapping Pure Black Footer!) */}
-      {publicConfig.show_coming_soon && (
-        <section className="cosmic-section" id="coming-soon">
-          <div className="container">
-            <div className="cosmic-monolith">
-              <div className="cosmic-badge">
+        {/* Coming Soon — Studio v2.0 */}
+        {publicConfig.show_coming_soon && (
+          <section className="section" id="coming-soon">
+            <div className="soon-panel">
+              <div className="soon-pill">
                 <span className="pulse-dot" />
-                <span>COMING SOON · SAMIUL STUDIO v2.0</span>
+                <span>COMING SOON · STUDIO v2.0</span>
               </div>
-              <h2 className="section-title" style={{ color: '#FFFFFF', marginBottom: 10 }}>
-                দারুণ কিছু আসছে খুব শীঘ্রই! 🚀
+              <h2 className="section-title" style={{ marginBottom: 8 }}>
+                Next-Gen AI Creator Tools Dropping Soon
               </h2>
-              <p style={{ margin: 0, maxWidth: 640, color: 'rgba(255,255,255,0.82)' }}>
-                বাংলাদেশের কনটেন্ট ক্রিয়েটর ও ভিডিও এডিটরদের জন্য সম্পূর্ণ AI-পাওয়ার্ড নেক্সট-জেন
-                আপডেট তৈরি হচ্ছে—একদম ফ্রিতে!
+              <p className="section-sub" style={{ maxWidth: 620 }}>
+                Built specifically for editors, filmmakers &amp; Bangladeshi creators — coming free
+                inside Samiul Downloader v2.0.
               </p>
 
-              <div className="cosmic-grid">
-                <div className="cosmic-card">
-                  <Bot size={24} color="#FFAD49" />
+              <div className="soon-grid">
+                <div className="soon-card">
+                  <Bot size={22} color="#10B981" />
                   <h3>Telegram Instant Bot</h3>
-                  <p>টেলিগ্রামে লিংক পাঠালেই মুহূর্তের মধ্যে 4K ভিডিও ইনবক্সে চলে আসবে।</p>
+                  <p>Forward any link in Telegram and get crisp 4K video back in seconds.</p>
                 </div>
-                <div className="cosmic-card">
-                  <Wand2 size={24} color="#EE45AB" />
-                  <h3>AI Bangla Captions</h3>
-                  <p>যেকোনো ডাউনলোড করা ভিডিওর অটো বাংলা ও ইংরেজি সাবটাইটেল তৈরি হবে।</p>
+                <div className="soon-card">
+                  <Wand2 size={22} color="#06B6D4" />
+                  <h3>AI Bangla &amp; English Captions</h3>
+                  <p>Auto-generate studio SRT subtitles directly alongside downloaded videos.</p>
                 </div>
-                <div className="cosmic-card">
-                  <Scissors size={24} color="#00E5FF" />
-                  <h3>Smart Clip Trimmer</h3>
-                  <p>বড় ভিডিও থেকে শুধু পছন্দের ১৫ সেকেন্ড কেটে সরাসরি সেভ করার সুবিধা।</p>
+                <div className="soon-card">
+                  <Scissors size={22} color="#60A5FA" />
+                  <h3>Precision Clip Trimmer</h3>
+                  <p>Cut and save only the exact seconds you need from long podcasts or vlogs.</p>
                 </div>
-                <div className="cosmic-card">
-                  <Layers size={24} color="#A78BFA" />
-                  <h3>Playlist Batch Saver</h3>
-                  <p>পুরো প্লেলিস্টের সব ভিডিও একসাথে কিউ দিয়ে ১ ক্লিকে ডাউনলোড।</p>
+                <div className="soon-card">
+                  <Layers size={22} color="#A78BFA" />
+                  <h3>Batch Playlist Queue</h3>
+                  <p>Download entire playlists and creator collections in one clean batch.</p>
                 </div>
               </div>
 
-              <div className="cosmic-footer-row">
-                <span style={{ color: 'rgba(255,255,255,0.85)', fontWeight: 600 }}>
-                  নতুন আপডেটের খবর সবার আগে পেতে সামিউল ফাহিমের সাথে যুক্ত থাকুন!
+              <div className="soon-foot">
+                <span style={{ fontSize: '0.88rem', color: 'var(--ink-secondary)' }}>
+                  Follow Samiul Fahim on Facebook to get early access when Studio v2.0 launches!
                 </span>
                 <a
                   href={BRAND.creator.facebook}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="glossy-cta sm"
+                  className="spatial-cta sm"
                 >
-                  <FacebookIcon size={17} />
+                  <FacebookIcon size={16} />
                   <span>Follow on Facebook</span>
                 </a>
               </div>
             </div>
-          </div>
-        </section>
-      )}
+          </section>
+        )}
+      </main>
 
-      {/* Pure Black Luxury Footer + Personal Brand Spotlight (ONLY Facebook!) */}
-      <footer
-        className="black-footer"
-        style={!publicConfig.show_coming_soon ? { paddingTop: 56 } : undefined}
-      >
+      {/* Creator Spotlight (ONLY Facebook!) & Clean Footer */}
+      <footer className="footer">
         <div className="container">
           <div className="creator-bar">
             <div className="creator-left">
@@ -1173,30 +1226,17 @@ export default function App() {
               </div>
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.35rem', margin: 0 }}>
+                  <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.3rem', margin: 0 }}>
                     {BRAND.creator.name}
                   </h2>
-                  <span
-                    style={{
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 4,
-                      padding: '3px 10px',
-                      borderRadius: 999,
-                      background: 'rgba(238, 69, 171, 0.18)',
-                      color: '#F472B6',
-                      fontSize: '0.7rem',
-                      fontWeight: 700,
-                      fontFamily: 'var(--font-mono)',
-                    }}
-                  >
-                    <BadgeCheck size={13} /> CREATOR
+                  <span className="tag-pill accent">
+                    <BadgeCheck size={12} /> CREATOR
                   </span>
                 </div>
-                <p style={{ margin: '4px 0 3px', color: 'rgba(255,255,255,0.78)', fontSize: '0.9rem' }}>
+                <p style={{ margin: '4px 0 2px', color: 'var(--ink-secondary)', fontSize: '0.88rem' }}>
                   {BRAND.creator.role}
                 </p>
-                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem', color: 'rgba(255,255,255,0.52)' }}>
+                <div style={{ fontFamily: 'var(--font-mono)', fontSize: '0.73rem', color: 'var(--ink-muted)' }}>
                   {BRAND.creator.organization} · {BRAND.creator.location}
                 </div>
               </div>
@@ -1206,18 +1246,18 @@ export default function App() {
               href={BRAND.creator.facebook}
               target="_blank"
               rel="noopener noreferrer"
-              className="glossy-cta sm"
+              className="spatial-cta sm"
             >
-              <FacebookIcon size={17} />
+              <FacebookIcon size={16} />
               <span>Connect on Facebook</span>
             </a>
           </div>
 
           <div className="footer-bottom">
-            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 10 }}>
-              <BrandLogo size={26} />
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 9 }}>
+              <BrandLogo size={24} />
               <span>
-                <strong style={{ color: '#FFFFFF' }}>{BRAND.fullName}</strong> · Made with ❤️ in
+                <strong style={{ color: 'var(--ink)' }}>{BRAND.fullName}</strong> · Crafted in
                 Bangladesh by {BRAND.creator.name}
               </span>
             </div>
@@ -1247,12 +1287,12 @@ export default function App() {
                 marginBottom: 12,
               }}
             >
-              <h3 style={{ fontFamily: 'var(--font-display)', margin: 0, fontSize: '1.22rem' }}>
+              <h3 style={{ fontFamily: 'var(--font-display)', margin: 0, fontSize: '1.18rem' }}>
                 {modal === 'privacy' ? 'Privacy Policy' : 'Terms of Use'}
               </h3>
               <button
                 type="button"
-                className="theme-btn"
+                className="icon-circle"
                 onClick={() => setModal(null)}
                 aria-label="Close"
               >
@@ -1261,16 +1301,15 @@ export default function App() {
             </div>
             {modal === 'privacy' ? (
               <p style={{ color: 'var(--ink-secondary)', margin: 0, lineHeight: 1.7 }}>
-                <strong>{BRAND.fullName}</strong> respects your privacy 100%. We never ask for
-                accounts, never log your submitted video URLs, and protect every download with an
-                encrypted one-time session token. Temporary files are automatically erased shortly
-                after download.
+                <strong>{BRAND.fullName}</strong> operates on a strict zero-log policy. We do not
+                require accounts, never log your submitted URLs, and lock every file download to a
+                cryptographic one-time session token. Temporary files are automatically erased.
               </p>
             ) : (
               <p style={{ color: 'var(--ink-secondary)', margin: 0, lineHeight: 1.7 }}>
-                Please use {BRAND.fullName} only for personal, licensed, Creative Commons, or
-                content you have permission to save. Users are responsible for following copyright
-                laws and source platform guidelines.
+                Please use {BRAND.fullName} strictly for media you own, created, or have explicit
+                permission to download. Users are responsible for complying with copyright laws and
+                source platform terms.
               </p>
             )}
           </div>
