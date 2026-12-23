@@ -345,6 +345,67 @@ def pot_server_available() -> bool:
         return False
 
 
+def warp_proxy_available() -> bool:
+    try:
+        with socket.create_connection(("127.0.0.1", 40000), timeout=0.4):
+            return True
+    except Exception:
+        return False
+
+
+def extract_youtube_id(url: str) -> Optional[str]:
+    patterns = [
+        r"(?:youtube\.com/watch\?.*?v=)([A-Za-z0-9_-]{11})",
+        r"(?:youtu\.be/)([A-Za-z0-9_-]{11})",
+        r"(?:youtube\.com/shorts/)([A-Za-z0-9_-]{11})",
+        r"(?:youtube\.com/embed/)([A-Za-z0-9_-]{11})",
+    ]
+    for pat in patterns:
+        m = re.search(pat, url)
+        if m:
+            return m.group(1)
+    return None
+
+
+def fetch_youtube_oembed(url: str) -> Optional[Dict[str, Any]]:
+    vid = extract_youtube_id(url)
+    if not vid:
+        return None
+    clean_watch = f"https://www.youtube.com/watch?v={vid}"
+    try:
+        oembed_url = f"https://www.youtube.com/oembed?url={quote(clean_watch, safe='')}&format=json"
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            d = json.loads(r.read())
+            return {
+                "title": d.get("title") or "YouTube Video",
+                "uploader": d.get("author_name") or "YouTube Creator",
+                "platform": "YouTube",
+                "no_watermark": False,
+                "thumbnail": f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+                "duration": None,
+                "duration_string": "",
+                "view_count": None,
+                "webpage_url": clean_watch,
+                "thumbnail_only": True,
+                "formats": {"video": [], "audio": []},
+            }
+    except Exception:
+        return {
+            "title": "YouTube Video",
+            "uploader": "YouTube",
+            "platform": "YouTube",
+            "no_watermark": False,
+            "thumbnail": f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+            "duration": None,
+            "duration_string": "",
+            "view_count": None,
+            "webpage_url": clean_watch,
+            "thumbnail_only": True,
+            "formats": {"video": [], "audio": []},
+        }
+
+
 def prepare_cookies_file() -> Optional[str]:
     path_env = os.getenv("YTDLP_COOKIES_PATH", "").strip()
     if path_env and Path(path_env).is_file():
@@ -580,14 +641,14 @@ def get_active_cookies_file() -> Optional[str]:
     return None
 
 
-def base_ydl_opts(yt_strategy: Optional[str] = None) -> Dict[str, Any]:
+def base_ydl_opts(yt_strategy: Optional[str] = None, use_warp: bool = False) -> Dict[str, Any]:
     """
     Build fast yt-dlp options:
-    - Forces IPv4 to avoid datacenter IPv6 blocks
-    - With cookies, extracts 4K YouTube videos & Shorts in 2-4 seconds
-    - Without cookies, avoids slow sequential 40s hangs on 0.1 vCPU free containers
+    - Routes YouTube through local Cloudflare WARP userspace SOCKS5 proxy (127.0.0.1:40000) when available
+    - Uses bgutil-pot PO-token server + Deno JS solver + optional custom cookies
     """
     cookie_path = get_active_cookies_file()
+    custom_proxy = os.getenv("YTDLP_PROXY", "").strip()
     opts: Dict[str, Any] = {
         "quiet": True,
         "no_warnings": True,
@@ -595,7 +656,7 @@ def base_ydl_opts(yt_strategy: Optional[str] = None) -> Dict[str, Any]:
         "geo_bypass": True,
         "nocheckcertificate": True,
         "source_address": "0.0.0.0",
-        "socket_timeout": 12,
+        "socket_timeout": 14,
         "retries": 1,
         "fragment_retries": 2,
         "http_headers": {
@@ -608,16 +669,26 @@ def base_ydl_opts(yt_strategy: Optional[str] = None) -> Dict[str, Any]:
         },
     }
 
+    if custom_proxy:
+        opts["proxy"] = custom_proxy
+    elif use_warp and warp_proxy_available():
+        opts["proxy"] = "socks5://127.0.0.1:40000"
+
     extractor_args: Dict[str, Any] = {}
+    if pot_server_available() and yt_strategy in ("warp_pot", "direct_pot"):
+        extractor_args["youtubepot-bgutilhttp"] = {"base_url": ["http://127.0.0.1:4416"]}
+
     if cookie_path:
         opts["cookiefile"] = cookie_path
         if yt_strategy == "cookie_tv":
             extractor_args["youtube"] = {"player_client": ["tv", "web"]}
     else:
-        if yt_strategy == "fast_mobile":
-            extractor_args["youtube"] = {"player_client": ["android_vr", "ios"]}
-        elif yt_strategy == "fast_tv":
-            extractor_args["youtube"] = {"player_client": ["tv_embedded", "mweb"]}
+        if yt_strategy == "warp_mobile":
+            extractor_args["youtube"] = {"player_client": ["android_vr", "ios", "tv"]}
+        elif yt_strategy == "warp_pot":
+            extractor_args["youtube"] = {"player_client": ["mweb", "web"]}
+        elif yt_strategy == "direct_mobile":
+            extractor_args["youtube"] = {"player_client": ["android_vr", "tv_embedded"]}
 
     if extractor_args:
         opts["extractor_args"] = extractor_args
@@ -630,17 +701,22 @@ def base_ydl_opts(yt_strategy: Optional[str] = None) -> Dict[str, Any]:
 def extract_with_resilience(raw_url: str) -> Dict[str, Any]:
     url = normalize_media_url(raw_url)
     has_cookies = bool(get_active_cookies_file())
+    has_warp = warp_proxy_available()
+
     if is_youtube_url(url):
-        strategies: List[Optional[str]] = (
-            [None, "cookie_tv"] if has_cookies else ["fast_mobile", "fast_tv"]
-        )
+        if has_cookies:
+            attempts = [(None, has_warp), ("cookie_tv", False)]
+        elif has_warp:
+            attempts = [("warp_mobile", True), ("warp_pot", True), ("direct_mobile", False)]
+        else:
+            attempts = [("direct_mobile", False)]
     else:
-        strategies = [None]
+        attempts = [(None, False)]
 
     last_exc: Optional[Exception] = None
-    for strat in strategies:
+    for strat, use_warp in attempts:
         try:
-            opts = base_ydl_opts(yt_strategy=strat)
+            opts = base_ydl_opts(yt_strategy=strat, use_warp=use_warp)
             opts["skip_download"] = True
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=False)
@@ -1053,6 +1129,12 @@ async def analyze_media(
     try:
         info = await asyncio.to_thread(extract_with_resilience, url)
     except Exception as exc:
+        # Even if YouTube video stream is temporarily rate-limited, STILL return HD Thumbnail via oEmbed!
+        if is_youtube_url(url):
+            fallback = await asyncio.to_thread(fetch_youtube_oembed, url)
+            if fallback:
+                fallback["notice"] = friendly_media_error(exc)
+                return fallback
         raise HTTPException(status_code=422, detail=friendly_media_error(exc))
 
     qualities = build_quality_options(info, tiktok_mode=tiktok)
@@ -1131,22 +1213,26 @@ def _run_download_job(job_id: str, raw_url: str, req: DownloadRequest):
             job["progress"] = 98.0
 
     has_cookies = bool(get_active_cookies_file())
+    has_warp = warp_proxy_available()
     if is_youtube_url(url):
-        strategies: List[Optional[str]] = (
-            [None, "cookie_tv"] if has_cookies else ["fast_mobile", "fast_tv"]
-        )
+        if has_cookies:
+            attempts = [(None, has_warp), ("cookie_tv", False)]
+        elif has_warp:
+            attempts = [("warp_mobile", True), ("warp_pot", True), ("direct_mobile", False)]
+        else:
+            attempts = [("direct_mobile", False)]
     else:
-        strategies = [None]
+        attempts = [(None, False)]
     last_exc: Optional[Exception] = None
 
-    for strat in strategies:
+    for strat, use_warp in attempts:
         for leftover in job_dir.iterdir():
             try:
                 leftover.unlink()
             except Exception:
                 pass
 
-        opts = base_ydl_opts(yt_strategy=strat)
+        opts = base_ydl_opts(yt_strategy=strat, use_warp=use_warp)
         opts["outtmpl"] = str(job_dir / "media_%(id)s.%(ext)s")
         opts["max_filesize"] = MAX_FILESIZE_MB * 1024 * 1024
         opts["progress_hooks"] = [progress_hook]
@@ -1362,6 +1448,7 @@ async def vault_overview(
             "ytdlp_version": getattr(yt_dlp.version, "__version__", "unknown"),
             "ffmpeg_ready": bool(FFMPEG_LOCATION),
             "pot_provider_active": pot_server_available(),
+            "warp_proxy_active": warp_proxy_available(),
             "deno_ready": bool(shutil.which("deno")),
             "cookies_configured": bool(get_active_cookies_file()),
             "uptime_seconds": int(time.time() - APP_START_TIME),
