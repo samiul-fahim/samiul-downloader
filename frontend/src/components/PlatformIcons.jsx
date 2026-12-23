@@ -4,14 +4,13 @@ export function BrandLogo({ size = 40 }) {
   return (
     <svg width={size} height={size} viewBox="0 0 64 64" fill="none" aria-hidden="true">
       <defs>
-        <linearGradient id="sdLogoBg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#C52FCD" />
-          <stop offset="48%" stopColor="#EE45AB" />
-          <stop offset="76%" stopColor="#FF7171" />
-          <stop offset="100%" stopColor="#FFAD49" />
+        <linearGradient id="sdLogoBg" x1="4" y1="2" x2="60" y2="62" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#10B981" />
+          <stop offset="52%" stopColor="#06B6D4" />
+          <stop offset="100%" stopColor="#4F46E5" />
         </linearGradient>
-        <linearGradient id="sdLogoGloss" x1="32" y1="4" x2="32" y2="34" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.45" />
+        <linearGradient id="sdLogoGloss" x1="32" y1="3" x2="32" y2="34" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.46" />
           <stop offset="100%" stopColor="#FFFFFF" stopOpacity="0" />
         </linearGradient>
       </defs>

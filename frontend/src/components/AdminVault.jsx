@@ -2,7 +2,9 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   ArrowLeft,
+  BarChart3,
   Check,
+  Download,
   Eye,
   EyeOff,
   HeartHandshake,
@@ -18,10 +20,11 @@ import {
   Sliders,
   Star,
   Trash2,
+  Users,
 } from 'lucide-react';
 import { setApiBaseUrl } from '../config';
 
-const ADMIN_TOKEN_KEY = 'samiul_vault_session_v3';
+const ADMIN_TOKEN_KEY = 'samiul_vault_session_v4';
 
 export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, onClose }) {
   const [token, setToken] = useState(() => {
@@ -36,20 +39,19 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
   const [authError, setAuthError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const [tab, setTab] = useState('donations'); // donations | feedback | site | security
+  const [tab, setTab] = useState('analytics'); // analytics | donations | feedback | site | security
   const [settings, setSettings] = useState(null);
   const [feedbacks, setFeedbacks] = useState([]);
   const [ratingSummary, setRatingSummary] = useState({ average: 4.9, count: 0 });
+  const [analytics, setAnalytics] = useState(null);
   const [diagnostics, setDiagnostics] = useState(null);
   const [toast, setToast] = useState('');
 
-  // New donation method quick-add state
   const [newLabel, setNewLabel] = useState('');
   const [newNumber, setNewNumber] = useState('');
   const [newNote, setNewNote] = useState('Send Money');
   const [newColor, setNewColor] = useState('#E2136E');
 
-  // Password change & backend URL state
   const [curPwd, setCurPwd] = useState('');
   const [nextPwd, setNextPwd] = useState('');
   const [endpointInput, setEndpointInput] = useState(apiBase);
@@ -79,6 +81,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
         setSettings(data.settings);
         setFeedbacks(data.feedbacks || []);
         setRatingSummary(data.rating_summary || { average: 4.9, count: 0 });
+        setAnalytics(data.analytics || null);
         setDiagnostics(data.diagnostics || null);
       } catch (err) {
         setAuthError(err.message || 'Cannot connect to backend server.');
@@ -138,7 +141,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
       const data = await res.json();
       setSettings(data.settings);
       onConfigRefresh?.();
-      showToast('Changes saved & encrypted!');
+      showToast('Saved & encrypted!');
     } catch (err) {
       setAuthError(err.message || 'Save failed.');
     } finally {
@@ -219,7 +222,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
       setToken(data.token);
       setCurPwd('');
       setNextPwd('');
-      showToast('Admin password updated & re-encrypted!');
+      showToast('Admin password updated!');
     } catch (err) {
       setAuthError(err.message);
     }
@@ -229,10 +232,9 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
     e.preventDefault();
     const cleaned = setApiBaseUrl(endpointInput);
     onApiBaseChange(cleaned);
-    showToast('Backend URL saved!');
+    showToast('Endpoint updated!');
   };
 
-  // ---------------- Login Gate ----------------
   if (!token) {
     return (
       <div className="vault-overlay">
@@ -247,7 +249,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
           </div>
           <h1 className="vault-title">Samiul Control Vault</h1>
           <p className="vault-sub">
-            Encrypted owner console. Protected by PBKDF2-SHA256 &amp; brute-force rate limiting.
+            Encrypted owner console. Protected by PBKDF2-SHA256 &amp; origin-locked authentication.
           </p>
 
           <form onSubmit={handleLogin} className="vault-form">
@@ -283,7 +285,8 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
     );
   }
 
-  // ---------------- Authenticated Control Dashboard ----------------
+  const platformEntries = Object.entries(analytics?.platforms || {}).sort((a, b) => b[1] - a[1]);
+
   return (
     <div className="vault-overlay">
       <div className="vault-shell">
@@ -296,7 +299,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
             <div>
               <h1 className="vault-dash-title">Samiul Control Center</h1>
               <span className="vault-enc-badge">
-                <ShieldCheck size={13} /> Encrypted Vault Active
+                <ShieldCheck size={13} /> Origin-Locked · Encrypted Vault
               </span>
             </div>
           </div>
@@ -328,11 +331,19 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
         <div className="vault-tabs">
           <button
             type="button"
+            className={`vault-tab ${tab === 'analytics' ? 'active' : ''}`}
+            onClick={() => setTab('analytics')}
+          >
+            <BarChart3 size={16} />
+            <span>Visitors &amp; Analytics</span>
+          </button>
+          <button
+            type="button"
             className={`vault-tab ${tab === 'donations' ? 'active' : ''}`}
             onClick={() => setTab('donations')}
           >
             <HeartHandshake size={16} />
-            <span>Donations &amp; Numbers</span>
+            <span>Donations</span>
           </button>
           <button
             type="button"
@@ -348,7 +359,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
             onClick={() => setTab('site')}
           >
             <Sliders size={16} />
-            <span>Site, Branding &amp; GA4</span>
+            <span>Site &amp; GA4</span>
           </button>
           <button
             type="button"
@@ -360,12 +371,61 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
           </button>
         </div>
 
+        {tab === 'analytics' && (
+          <div className="vault-card">
+            <h2>Live Visitor &amp; Download Traffic</h2>
+            <p style={{ marginTop: 0 }}>
+              Privacy-safe anonymous counters — plus connect your Google Analytics 4 ID in the
+              <strong> Site &amp; GA4</strong> tab for full country/device charts.
+            </p>
+
+            <div className="vault-stats-4">
+              <div className="vault-stat-box">
+                <Users size={18} color="#10B981" />
+                <div className="vault-stat-num">{analytics?.today_visits ?? 0}</div>
+                <span>Today&apos;s Visitors</span>
+              </div>
+              <div className="vault-stat-box">
+                <BarChart3 size={18} color="#06B6D4" />
+                <div className="vault-stat-num">{analytics?.total_visits ?? 0}</div>
+                <span>Total Visitors</span>
+              </div>
+              <div className="vault-stat-box">
+                <Download size={18} color="#818CF8" />
+                <div className="vault-stat-num">{analytics?.total_downloads ?? 0}</div>
+                <span>Total Downloads</span>
+              </div>
+              <div className="vault-stat-box">
+                <Star size={18} color="#F59E0B" />
+                <div className="vault-stat-num">{ratingSummary.average} ★</div>
+                <span>{ratingSummary.count} User Reviews</span>
+              </div>
+            </div>
+
+            <div style={{ marginTop: 22 }}>
+              <h3 style={{ margin: '0 0 10px', fontSize: '0.95rem' }}>Downloads by Platform</h3>
+              {platformEntries.length === 0 ? (
+                <div className="vault-empty">Downloads will appear here by platform in real time.</div>
+              ) : (
+                <div className="vault-diag-list">
+                  {platformEntries.map(([plat, cnt]) => (
+                    <div key={plat}>
+                      <span>{plat}</span>
+                      <strong>{cnt} downloads</strong>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {settings && tab === 'donations' && (
           <div className="vault-card">
             <div className="vault-row-between">
               <div>
                 <h2>Donation Section Visibility</h2>
-                <p>Instantly show or hide the Bengali Support/Donation card on the homepage.</p>
+                <p>Instantly show or hide the Support/Donation card on the homepage.</p>
               </div>
               <label className="vault-switch">
                 <input
@@ -382,7 +442,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
             </div>
 
             <div className="vault-field">
-              <label>Donation Headline (Bangla / English)</label>
+              <label>Donation Headline</label>
               <input
                 type="text"
                 value={settings.donation_title || ''}
@@ -391,7 +451,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
             </div>
 
             <div className="vault-field">
-              <label>Motivational Message (Why users should support you)</label>
+              <label>Motivational Message (Bangla / English)</label>
               <textarea
                 rows={3}
                 value={settings.donation_message || ''}
@@ -408,7 +468,6 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                     value={m.color || '#E2136E'}
                     onChange={(e) => updateMethodField(m.id, 'color', e.target.value)}
                     className="vault-color"
-                    title="Brand color"
                   />
                   <input
                     type="text"
@@ -479,7 +538,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                 disabled={loading}
               >
                 <Save size={16} />
-                <span>Save All Donation Settings</span>
+                <span>Save Donation Settings</span>
               </button>
             </div>
           </div>
@@ -493,7 +552,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                   User Ratings &amp; Suggestions ({ratingSummary.average} ★ · {ratingSummary.count}{' '}
                   reviews)
                 </h2>
-                <p>See what users want improved and remove spam in 1 click.</p>
+                <p>Read improvement ideas and remove spam in 1 click.</p>
               </div>
               <label className="vault-switch">
                 <input
@@ -519,7 +578,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                       <div className="vault-fb-head">
                         <strong>{fb.name}</strong>
                         <span className="vault-fb-stars">
-                          <Star size={13} fill="#FFAD49" color="#FFAD49" /> {fb.rating}/5
+                          <Star size={13} fill="#F59E0B" color="#F59E0B" /> {fb.rating}/5
                         </span>
                         <span className="vault-fb-cat">{fb.category}</span>
                       </div>
@@ -542,20 +601,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
 
         {settings && tab === 'site' && (
           <div className="vault-card">
-            <h2>Branding, Google Analytics &amp; Modules</h2>
-
-            <div className="vault-field">
-              <label>Downloaded Filename Branding (shown in brackets after original title)</label>
-              <input
-                type="text"
-                value={settings.brand_suffix || ''}
-                onChange={(e) => setSettings({ ...settings, brand_suffix: e.target.value })}
-                placeholder="Samiul Downloader"
-              />
-              <small>
-                Preview: <code>My Video Title ({settings.brand_suffix || 'Samiul Downloader'}).mp4</code>
-              </small>
-            </div>
+            <h2>Branding, Google Analytics (GA4) &amp; Modules</h2>
 
             <div className="vault-field">
               <label>Google Analytics 4 (GA4) Measurement ID</label>
@@ -563,17 +609,34 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                 type="text"
                 value={settings.ga_measurement_id || ''}
                 onChange={(e) => setSettings({ ...settings, ga_measurement_id: e.target.value })}
-                placeholder="G-XXXXXXXXXX (leave blank for zero analytics)"
+                placeholder="G-XXXXXXXXXX"
               />
+              <small style={{ color: '#94A3B8' }}>
+                Paste your Measurement ID from analytics.google.com and click Save — live visitor
+                tracking starts immediately!
+              </small>
             </div>
 
             <div className="vault-field">
-              <label>Top Announcement Ribbon (optional — leave blank to hide)</label>
+              <label>Downloaded Filename Branding (in brackets after original title)</label>
+              <input
+                type="text"
+                value={settings.brand_suffix || ''}
+                onChange={(e) => setSettings({ ...settings, brand_suffix: e.target.value })}
+                placeholder="Samiul Downloader"
+              />
+              <small style={{ color: '#94A3B8' }}>
+                Preview: <code>My Video ({settings.brand_suffix || 'Samiul Downloader'}).mp4</code>
+              </small>
+            </div>
+
+            <div className="vault-field">
+              <label>Top Announcement Ribbon (optional)</label>
               <input
                 type="text"
                 value={settings.announcement_text || ''}
                 onChange={(e) => setSettings({ ...settings, announcement_text: e.target.value })}
-                placeholder="e.g. New 4K & TikTok No-Watermark Engine Live!"
+                placeholder="Leave blank to hide"
               />
             </div>
 
@@ -581,7 +644,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
               <div>
                 <strong>Coming Soon (Studio v2.0) Showcase</strong>
                 <p style={{ margin: 0, fontSize: '0.84rem' }}>
-                  Show or hide the dark cosmic v2.0 teaser banner.
+                  Show or hide the v2.0 teaser section.
                 </p>
               </div>
               <label className="vault-switch">
@@ -602,7 +665,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                 disabled={loading}
               >
                 <Save size={16} />
-                <span>Save Site Settings</span>
+                <span>Save Site &amp; GA4 Settings</span>
               </button>
             </div>
           </div>
@@ -612,12 +675,12 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
           <div className="vault-grid-2">
             <div className="vault-card">
               <h2>Private Engine Diagnostics</h2>
-              <p style={{ marginTop: 0 }}>Hidden from public visitors — visible only to you.</p>
+              <p style={{ marginTop: 0 }}>Hidden from public users — visible only to you.</p>
               {diagnostics && (
                 <div className="vault-diag-list">
                   <div>
                     <span>Status</span>
-                    <strong style={{ color: '#4ade80' }}>ONLINE</strong>
+                    <strong style={{ color: '#10B981' }}>ONLINE (ORIGIN-LOCKED)</strong>
                   </div>
                   <div>
                     <span>Extractor Version</span>
@@ -628,16 +691,18 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
                     <strong>{diagnostics.ffmpeg_ready ? 'Ready' : 'Missing'}</strong>
                   </div>
                   <div>
+                    <span>YouTube PO-Token</span>
+                    <strong style={{ color: diagnostics.pot_provider_active ? '#10B981' : '#F59E0B' }}>
+                      {diagnostics.pot_provider_active ? 'Active (Rust)' : 'Fallback'}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Deno JS Solver</span>
+                    <strong>{diagnostics.deno_ready ? 'Ready' : 'Node Fallback'}</strong>
+                  </div>
+                  <div>
                     <span>Cookies Boost</span>
                     <strong>{diagnostics.cookies_configured ? 'Active' : 'Standard'}</strong>
-                  </div>
-                  <div>
-                    <span>Active Downloads</span>
-                    <strong>{diagnostics.active_jobs}</strong>
-                  </div>
-                  <div>
-                    <span>Uptime</span>
-                    <strong>{Math.floor(diagnostics.uptime_seconds / 60)} min</strong>
                   </div>
                 </div>
               )}
@@ -645,13 +710,13 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
               <form onSubmit={handleSaveEndpoint} style={{ marginTop: 20 }}>
                 <div className="vault-field">
                   <label>
-                    <Server size={13} /> Backend API Endpoint Override
+                    <Server size={13} /> Backend Endpoint Override
                   </label>
                   <input
                     type="url"
                     value={endpointInput}
                     onChange={(e) => setEndpointInput(e.target.value)}
-                    placeholder="https://samiul-downloader-api.onrender.com"
+                    placeholder="https://..."
                   />
                 </div>
                 <button type="submit" className="vault-ghost-btn">
@@ -663,7 +728,7 @@ export default function AdminVault({ apiBase, onApiBaseChange, onConfigRefresh, 
             <div className="vault-card">
               <h2>Change Admin Password</h2>
               <p style={{ marginTop: 0 }}>
-                Update the temporary default password to your own private master password.
+                Replace the temporary default password with your private master password.
               </p>
               <form onSubmit={handleChangePassword}>
                 <div className="vault-field">
