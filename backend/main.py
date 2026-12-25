@@ -60,6 +60,7 @@ RATE_BUCKETS: Dict[str, Deque[float]] = {}
 RECENT_VISITORS: Dict[str, float] = {}
 ADMIN_LOCKOUTS: Dict[str, Dict[str, Any]] = {}
 YT_RAPID_CACHE: Dict[str, Dict[str, Any]] = {}
+IG_MEDIA_CACHE: Dict[str, Dict[str, Any]] = {}
 RAPIDAPI_KEY = os.getenv("RAPIDAPI_KEY", "").strip()
 RAPIDAPI_HOST = os.getenv("RAPIDAPI_HOST", "ytstream-download-youtube-videos.p.rapidapi.com").strip()
 RAPIDAPI_DL_HOST = os.getenv("RAPIDAPI_DL_HOST", "youtube-info-download-api.p.rapidapi.com").strip()
@@ -73,6 +74,10 @@ STORE_ENC_KEY = _derive_key(b"samiul-store-enc-v4")
 STORE_MAC_KEY = _derive_key(b"samiul-store-mac-v4")
 TOKEN_SIGN_KEY = _derive_key(b"samiul-token-sign-v4")
 CLIENT_SIGN_KEY = _derive_key(b"samiul-client-handshake-v4")
+HUMAN_SIGN_KEY = _derive_key(b"samiul-human-shield-v7")
+HUMAN_SESSION_TTL = 3600  # 1 hour verified human session
+BOT_CHALLENGES: Dict[str, Dict[str, Any]] = {}
+TG_MEDIA_CACHE: Dict[str, Dict[str, Any]] = {}
 
 
 def _stream_cipher(data: bytes, key: bytes, nonce: bytes) -> bytes:
@@ -811,7 +816,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS_LIST if ALLOWED_ORIGINS_LIST else ["*"],
     allow_credentials=False,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Job-Token", "X-Client-Auth", "Authorization"],
+    allow_headers=["Content-Type", "X-Job-Token", "X-Client-Auth", "X-Human-Token", "Authorization"],
     expose_headers=["Content-Disposition", "Content-Length", "X-Filename"],
 )
 
@@ -924,6 +929,446 @@ def is_youtube_url(url: str) -> bool:
 def is_tiktok_url(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return "tiktok.com" in host
+
+
+def is_instagram_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return "instagram.com" in host or "instagr.am" in host
+
+
+def is_telegram_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(h == host or host.endswith(f".{h}") for h in ("t.me", "telegram.me", "telegram.dog"))
+
+
+def create_human_challenge(request: Request) -> Dict[str, Any]:
+    """Issues a short-lived SHA-256 Proof-of-Work anti-bot challenge bound to the client hash."""
+    cid = secrets.token_urlsafe(12)
+    nonce = secrets.token_hex(12)
+    chash = get_anon_client_hash(request)
+    now = time.time()
+    BOT_CHALLENGES[cid] = {"nonce": nonce, "chash": chash, "exp": now + 180}
+    if len(BOT_CHALLENGES) > 2500:
+        for k in [k for k, v in list(BOT_CHALLENGES.items()) if v.get("exp", 0) < now]:
+            BOT_CHALLENGES.pop(k, None)
+    return {"challenge_id": cid, "nonce": nonce, "difficulty": 3}
+
+
+def verify_human_challenge_solution(
+    request: Request, challenge_id: str, solution: str, honeypot: str = ""
+) -> str:
+    if honeypot and honeypot.strip():
+        raise HTTPException(status_code=403, detail="Automated bot activity detected.")
+    rec = BOT_CHALLENGES.pop(challenge_id, None)
+    if not rec or time.time() > rec.get("exp", 0):
+        raise HTTPException(status_code=400, detail="Verification expired. Please tap Verify again.")
+    chash = get_anon_client_hash(request)
+    if not hmac.compare_digest(rec["chash"], chash):
+        raise HTTPException(status_code=403, detail="Verification session mismatch.")
+    digest = hashlib.sha256(f"{rec['nonce']}:{solution}".encode("utf-8")).hexdigest()
+    if not digest.startswith("000"):
+        raise HTTPException(status_code=403, detail="Human verification proof invalid.")
+    exp = int(time.time()) + HUMAN_SESSION_TTL
+    rnd = secrets.token_urlsafe(8)
+    body = f"{exp}.{chash}.{rnd}"
+    sig = hmac.new(HUMAN_SIGN_KEY, body.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+    return f"{body}.{sig}"
+
+
+def verify_human_token(request: Request, token: Optional[str]):
+    """Enforces signed human-verified token on sensitive actions to stop bot attacks."""
+    if not token:
+        raise HTTPException(
+            status_code=403,
+            detail="Please complete the quick 'I'm Human' security check first.",
+        )
+    parts = token.split(".")
+    if len(parts) != 4:
+        raise HTTPException(status_code=403, detail="Invalid human verification token.")
+    exp_s, chash, rnd, sig = parts
+    try:
+        exp = int(exp_s)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Invalid human verification token.")
+    if time.time() > exp:
+        raise HTTPException(status_code=403, detail="Human verification expired. Tap Verify again.")
+    if not hmac.compare_digest(chash, get_anon_client_hash(request)):
+        raise HTTPException(status_code=403, detail="Human session mismatch. Please re-verify.")
+    expected = hmac.new(
+        HUMAN_SIGN_KEY, f"{exp_s}.{chash}.{rnd}".encode("utf-8"), hashlib.sha256
+    ).hexdigest()[:32]
+    if not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=403, detail="Invalid human verification signature.")
+
+
+def extract_telegram_media(raw_url: str) -> Dict[str, Any]:
+    """
+    Unlimited free extractor for public Telegram channel posts (t.me/<channel>/<post_id>):
+    extracts direct HD MP4 video streams & HD photos via Telegram's official embed endpoint.
+    """
+    import html as html_lib
+
+    url = raw_url.strip()
+    m = re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z0-9_]+)/(\d+)", url)
+    if not m:
+        raise ValueError("Please paste a public Telegram post link like https://t.me/channel/123")
+    channel, post_id = m.group(1), m.group(2)
+    cache_key = f"{channel}/{post_id}"
+    cached = TG_MEDIA_CACHE.get(cache_key)
+    if cached and time.time() - cached.get("ts", 0) < 600:
+        return cached["data"]
+
+    embed_url = f"https://t.me/{channel}/{post_id}?embed=1&single=1"
+    req = urllib.request.Request(
+        embed_url,
+        headers={
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+            ),
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=16) as resp:
+        body = resp.read().decode("utf-8", "ignore")
+
+    video_urls = []
+    for vm in re.findall(r'<video[^>]+src="([^"]+)"', body):
+        u = html_lib.unescape(vm)
+        if u.startswith("http") and u not in video_urls:
+            video_urls.append(u)
+    for sm in re.findall(r'<source[^>]+src="([^"]+)"', body):
+        u = html_lib.unescape(sm)
+        if u.startswith("http") and u not in video_urls:
+            video_urls.append(u)
+
+    photos = []
+    # Extract poster / photo background-image URLs
+    for idx, pm in enumerate(
+        re.findall(r"background-image:url\('([^']+)'\)", body), 1
+    ):
+        u = html_lib.unescape(pm)
+        if u.startswith("http") and not any(p["url"] == u for p in photos):
+            photos.append({
+                "id": f"tg_photo_{idx}",
+                "index": len(photos) + 1,
+                "url": u,
+                "width": 0,
+                "height": 0,
+                "label": "Original HD",
+                "is_video_cover": bool(video_urls),
+            })
+
+    author_m = re.search(r'class="tgme_widget_message_owner_name"[^>]*><span[^>]*>([^<]+)<', body)
+    uploader = html_lib.unescape(author_m.group(1)).strip() if author_m else f"@{channel}"
+
+    text_m = re.search(r'class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', body, re.S)
+    clean_caption = ""
+    if text_m:
+        clean_caption = html_lib.unescape(re.sub(r"<[^>]+>", " ", text_m.group(1))).strip()
+        clean_caption = re.sub(r"\s+", " ", clean_caption)
+    title = clean_caption[:95] if clean_caption else f"Telegram Video by {uploader}"
+
+    dur_m = re.search(r'class="message_video_duration"[^>]*>([^<]+)<', body)
+    duration_str = dur_m.group(1).strip() if dur_m else ""
+
+    if not video_urls and not photos:
+        raise RuntimeError(
+            "No public video or photo found in this Telegram post (private channels cannot be accessed)."
+        )
+
+    result = {
+        "cache_key": cache_key,
+        "canonical_url": f"https://t.me/{channel}/{post_id}",
+        "title": title,
+        "uploader": uploader,
+        "thumbnail": photos[0]["url"] if photos else None,
+        "duration_string": duration_str,
+        "video_urls": video_urls,
+        "photos": photos,
+    }
+    TG_MEDIA_CACHE[cache_key] = {"ts": time.time(), "data": result}
+    if len(TG_MEDIA_CACHE) > 200:
+        for k in list(TG_MEDIA_CACHE.keys())[:40]:
+            TG_MEDIA_CACHE.pop(k, None)
+    return result
+
+
+def extract_instagram_rich(raw_url: str) -> Dict[str, Any]:
+    """
+    Unlimited free Instagram extractor supporting:
+      - Single HD Photos (/p/...)
+      - Multi-Photo & Mixed Carousels (every slide in maximum original resolution)
+      - Reels & Video Posts (/reel/..., /reels/..., /tv/..., /share/...)
+    Uses yt-dlp's InstagramIE session (curl_cffi chrome impersonate on Render + webpage fallback).
+    """
+    from yt_dlp.extractor.instagram import InstagramIE, _id_to_pk
+    from yt_dlp.utils import traverse_obj, urlencode_postdata
+
+    url = raw_url.strip()
+    ydl = yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True})
+    ie = InstagramIE(ydl)
+    ie._real_initialize()
+
+    # Follow mobile /share/reel/... or /share/p/... or instagr.am redirects automatically
+    if "/share/" in url or "instagr.am" in url.lower():
+        try:
+            _, urlh = ie._download_webpage_handle(url, "share", fatal=False)
+            if urlh and getattr(urlh, "url", None):
+                url = str(urlh.url)
+        except Exception:
+            pass
+
+    m = re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+    if not m:
+        raise ValueError("Please paste a valid public Instagram Post, Photo, or Reel link.")
+    shortcode = m.group(1)
+    media_id = str(_id_to_pk(shortcode))
+    canonical_url = f"https://www.instagram.com/p/{shortcode}/"
+
+    cached = IG_MEDIA_CACHE.get(shortcode)
+    if cached and time.time() - cached.get("ts", 0) < 900:
+        return cached["data"]
+
+    product_info = None
+
+    if getattr(ie, "_can_impersonate", False):
+        try:
+            api_check = ie._download_json(
+                f"{ie._API_BASE_URL}/web/get_ruling_for_content/",
+                shortcode,
+                errnote=False,
+                fatal=False,
+                impersonate=True,
+                headers=ie._api_headers,
+                query={"content_type": "MEDIA", "target_id": media_id},
+            ) or {}
+            csrf = ie._get_cookies("https://www.instagram.com").get("csrftoken")
+            csrf_val = csrf.value if (csrf and api_check.get("status") == "ok") else None
+            headers = {
+                **ie._api_headers,
+                "X-FB-Friendly-Name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                "X-FB-LSD": ie._lsd_token,
+                "X-Requested-With": "XMLHttpRequest",
+                "Referer": canonical_url,
+            }
+            if csrf_val:
+                headers["X-CSRFToken"] = csrf_val
+            resp = ie._download_json(
+                "https://www.instagram.com/api/graphql",
+                shortcode,
+                fatal=False,
+                impersonate=True,
+                headers=headers,
+                data=urlencode_postdata({
+                    "lsd": ie._lsd_token,
+                    "fb_api_caller_class": "RelayModern",
+                    "fb_api_req_friendly_name": "PolarisLoggedOutDesktopWWWPostRootContentQuery",
+                    "server_timestamps": "true",
+                    "variables": json.dumps({"media_id": media_id}, separators=(",", ":")),
+                    "doc_id": "27130156389949648",
+                }),
+            )
+            media_obj = traverse_obj(resp, ("data", "xig_polaris_media", {dict}))
+            product_info = traverse_obj(media_obj, ("if_not_gated_logged_out", {dict}))
+        except Exception:
+            product_info = None
+
+    if not product_info:
+        webpage, _ = ie._download_webpage_handle(
+            canonical_url,
+            shortcode,
+            impersonate=getattr(ie, "_can_impersonate", False),
+        )
+        media_obj = traverse_obj(
+            webpage,
+            (
+                {ie._SJS_RE.findall},
+                ...,
+                {json.loads},
+                "require",
+                ...,
+                ...,
+                ...,
+                "__bbox",
+                "require",
+                lambda _, v: v[0] == "RelayPrefetchedStreamCache",
+                ...,
+                lambda _, v: v["__bbox"]["result"]["data"]["xig_polaris_media"],
+                "__bbox",
+                "result",
+                "data",
+                "xig_polaris_media",
+                {dict},
+                any,
+            ),
+        )
+        product_info = traverse_obj(media_obj, ("if_not_gated_logged_out", {dict}))
+
+    # Method 3: Public /embed/captioned/ HTML fallback if GraphQL & webpage cache both returned empty
+    if not product_info:
+        try:
+            import html as html_lib
+            emb_req = urllib.request.Request(
+                f"https://www.instagram.com/p/{shortcode}/embed/captioned/",
+                headers={
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+                    ),
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(emb_req, timeout=15) as er:
+                emb_html = er.read().decode("utf-8", "ignore")
+            v_m = re.search(r'\\?"video_url\\?"\s*:\s*\\?"(https:[^"\\]+)', emb_html)
+            d_m = re.search(r'\\?"display_url\\?"\s*:\s*\\?"(https:[^"\\]+)', emb_html)
+            img_m = re.search(r'class="EmbeddedMediaImage"[^>]+src="([^"]+)"', emb_html)
+            usr_m = re.search(r'class="UsernameText"[^>]*>([^<]+)<', emb_html)
+            v_url = v_m.group(1).replace("\\/", "/").replace("\\u0026", "&").replace("\\", "") if v_m else None
+            i_url = (
+                d_m.group(1).replace("\\/", "/").replace("\\u0026", "&").replace("\\", "")
+                if d_m
+                else (html_lib.unescape(img_m.group(1)) if img_m else None)
+            )
+            if v_url or i_url:
+                uname = html_lib.unescape(usr_m.group(1)).strip() if usr_m else "instagram"
+                result = {
+                    "shortcode": shortcode,
+                    "canonical_url": canonical_url,
+                    "title": f"Instagram by @{uname}",
+                    "uploader": f"@{uname}",
+                    "thumbnail": i_url,
+                    "duration": None,
+                    "duration_string": "",
+                    "view_count": None,
+                    "photos": (
+                        [{
+                            "id": "ig_photo_1",
+                            "index": 1,
+                            "url": i_url,
+                            "width": 0,
+                            "height": 0,
+                            "label": "Original HD",
+                            "is_video_cover": bool(v_url),
+                        }]
+                        if i_url
+                        else []
+                    ),
+                    "videos": (
+                        [{"index": 1, "url": v_url, "width": 0, "height": 1080, "thumb": i_url}]
+                        if v_url
+                        else []
+                    ),
+                }
+                IG_MEDIA_CACHE[shortcode] = {"ts": time.time(), "data": result}
+                return result
+        except Exception:
+            pass
+
+    if not product_info:
+        raise RuntimeError(
+            "Instagram could not load this post. Make sure the account is Public (not Private)."
+        )
+
+    def _best_img(obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        cands = (obj.get("image_versions2") or {}).get("candidates") or []
+        if not cands:
+            return None
+        best = max(
+            cands,
+            key=lambda c: (int(c.get("width") or 0) * int(c.get("height") or 0)),
+        )
+        if not (best.get("width") and best.get("height")):
+            best = cands[0]
+        w = int(best.get("width") or obj.get("original_width") or 0)
+        h = int(best.get("height") or obj.get("original_height") or 0)
+        return {"url": best["url"], "width": w, "height": h}
+
+    def _best_vids(obj: Dict[str, Any]) -> List[Dict[str, Any]]:
+        vids = obj.get("video_versions") or []
+        out = []
+        for v in vids:
+            if v.get("url"):
+                w = int(v.get("width") or obj.get("original_width") or 0)
+                h = int(v.get("height") or obj.get("original_height") or 0)
+                out.append({"url": v["url"], "width": w, "height": h})
+        out.sort(key=lambda x: x["height"] * x["width"], reverse=True)
+        return out
+
+    username = (product_info.get("user") or {}).get("username") or "instagram"
+    full_name = (product_info.get("user") or {}).get("full_name") or f"@{username}"
+    caption = ((product_info.get("caption") or {}).get("text") or "").strip()
+    first_line = next((ln.strip() for ln in caption.splitlines() if ln.strip()), "")
+    title = (first_line[:95] if first_line else f"Instagram by @{username}")
+
+    photos: List[Dict[str, Any]] = []
+    videos: List[Dict[str, Any]] = []
+    carousel = product_info.get("carousel_media") or []
+
+    if carousel:
+        for idx, slide in enumerate(carousel, 1):
+            im = _best_img(slide)
+            vs = _best_vids(slide)
+            if im:
+                photos.append({
+                    "id": f"ig_photo_{idx}",
+                    "index": idx,
+                    "url": im["url"],
+                    "width": im["width"],
+                    "height": im["height"],
+                    "label": f"{im['width']}×{im['height']}" if im["width"] and im["height"] else "Original HD",
+                    "is_video_cover": bool(vs),
+                })
+            if vs:
+                videos.append({
+                    "index": idx,
+                    "url": vs[0]["url"],
+                    "width": vs[0]["width"],
+                    "height": vs[0]["height"],
+                    "thumb": im["url"] if im else None,
+                })
+    else:
+        im = _best_img(product_info)
+        vs = _best_vids(product_info)
+        if im:
+            photos.append({
+                "id": "ig_photo_1",
+                "index": 1,
+                "url": im["url"],
+                "width": im["width"],
+                "height": im["height"],
+                "label": f"{im['width']}×{im['height']}" if im["width"] and im["height"] else "Original HD",
+                "is_video_cover": bool(vs),
+            })
+        if vs:
+            videos.append({
+                "index": 1,
+                "url": vs[0]["url"],
+                "width": vs[0]["width"],
+                "height": vs[0]["height"],
+                "thumb": im["url"] if im else None,
+            })
+
+    duration = product_info.get("video_duration")
+    result = {
+        "shortcode": shortcode,
+        "canonical_url": canonical_url,
+        "title": title,
+        "uploader": f"@{username}" if username else full_name,
+        "thumbnail": photos[0]["url"] if photos else None,
+        "duration": duration,
+        "duration_string": format_duration(duration) if duration else "",
+        "view_count": product_info.get("play_count") or product_info.get("view_count") or product_info.get("like_count"),
+        "photos": photos,
+        "videos": videos,
+    }
+    IG_MEDIA_CACHE[shortcode] = {"ts": time.time(), "data": result}
+    if len(IG_MEDIA_CACHE) > 200:
+        oldest = sorted(IG_MEDIA_CACHE.items(), key=lambda kv: kv[1].get("ts", 0))[:40]
+        for k, _ in oldest:
+            IG_MEDIA_CACHE.pop(k, None)
+    return result
 
 
 def friendly_media_error(exc: Exception) -> str:
@@ -1236,10 +1681,18 @@ class AnalyzeRequest(BaseModel):
     url: str = Field(..., min_length=6, max_length=2048)
 
 
+class HumanVerifyRequest(BaseModel):
+    challenge_id: str = Field(..., min_length=6, max_length=64)
+    solution: str = Field(..., min_length=1, max_length=64)
+    honeypot: str = Field("", max_length=120)
+
+
 class ThumbnailRequest(BaseModel):
-    thumbnail_url: str = Field(..., min_length=8, max_length=2048)
-    title: str = Field("Thumbnail", max_length=150)
+    thumbnail_url: str = Field(..., min_length=8, max_length=4096)
+    title: str = Field("Thumbnail", max_length=200)
     video_url: Optional[str] = Field(None, max_length=2048)
+    kind: str = Field("thumbnail", max_length=24)
+    slide_index: Optional[int] = Field(None, ge=1, le=50)
 
 
 class DownloadRequest(BaseModel):
@@ -1321,8 +1774,9 @@ async def init_session(request: Request):
     s = VAULT_STATE["settings"]
     return {
         "session_token": create_client_auth_token(request),
+        "challenge": create_human_challenge(request),
         "config": {
-            "show_donation": s.get("show_donation", True),
+            "show_donation": s.get("show_donation", False),
             "donation_title": s.get("donation_title", ""),
             "donation_message": s.get("donation_message", ""),
             "donation_methods": s.get("donation_methods", []),
@@ -1333,6 +1787,23 @@ async def init_session(request: Request):
             "rating_summary": compute_rating_summary(),
         },
     }
+
+
+@app.post("/api/s/challenge")
+async def get_human_challenge(request: Request):
+    enforce_origin_lock(request)
+    check_rate_limit(request, bucket="challenge", limit=30, window_sec=60)
+    return create_human_challenge(request)
+
+
+@app.post("/api/s/verify")
+async def verify_human(payload: HumanVerifyRequest, request: Request):
+    enforce_origin_lock(request)
+    check_rate_limit(request, bucket="verify_human", limit=20, window_sec=60)
+    human_token = verify_human_challenge_solution(
+        request, payload.challenge_id, payload.solution, payload.honeypot
+    )
+    return {"ok": True, "human_token": human_token, "expires_in": HUMAN_SESSION_TTL}
 
 
 @app.post("/api/feedback")
@@ -1404,37 +1875,47 @@ async def fetch_hd_thumbnail(
         last_err = None
         for u in candidates:
             try:
-                req = urllib.request.Request(
-                    u,
-                    headers={
-                        "User-Agent": (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
-                        )
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    data = resp.read(15 * 1024 * 1024)
+                hdrs = {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
+                    ),
+                    "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                }
+                if "cdninstagram.com" in u or "fbcdn.net" in u:
+                    hdrs["Referer"] = "https://www.instagram.com/"
+                req = urllib.request.Request(u, headers=hdrs)
+                with urllib.request.urlopen(req, timeout=18) as resp:
+                    data = resp.read(25 * 1024 * 1024)
                     ctype = resp.headers.get("Content-Type", "image/jpeg").split(";")[0].strip()
-                    if data and len(data) > 1000:
+                    if data and len(data) > 500:
                         return data, ctype
             except Exception as e:
                 last_err = e
                 continue
-        raise last_err or RuntimeError("Thumbnail unavailable.")
+        raise last_err or RuntimeError("Image unavailable.")
 
     try:
         img_bytes, ctype = await asyncio.to_thread(_download_img)
     except Exception:
-        raise HTTPException(status_code=422, detail="Could not fetch HD thumbnail for this link.")
+        raise HTTPException(status_code=422, detail="Could not fetch original HD image for this link.")
 
     ext = ".png" if "png" in ctype else ".webp" if "webp" in ctype else ".jpg"
-    clean_title = sanitize_filename(payload.title or "Thumbnail")
-    filename = (
-        f"{clean_title} - Thumbnail ({brand_suffix}){ext}"
-        if brand_suffix
-        else f"{clean_title} - Thumbnail{ext}"
-    )
+    clean_title = sanitize_filename(payload.title or ("Photo" if payload.kind == "photo" else "Thumbnail"))
+    if payload.kind == "photo":
+        slide_part = f" - Photo {payload.slide_index}" if payload.slide_index and payload.slide_index > 1 else ""
+        filename = (
+            f"{clean_title}{slide_part} ({brand_suffix}){ext}"
+            if brand_suffix
+            else f"{clean_title}{slide_part}{ext}"
+        )
+        record_download_stat("Instagram Photo")
+    else:
+        filename = (
+            f"{clean_title} - Thumbnail ({brand_suffix}){ext}"
+            if brand_suffix
+            else f"{clean_title} - Thumbnail{ext}"
+        )
     ascii_fb = re.sub(r"[^\x20-\x7E]+", "_", filename).replace('"', "")
     encoded_utf8 = quote(filename)
 
@@ -1454,33 +1935,190 @@ async def analyze_media(
     payload: AnalyzeRequest,
     request: Request,
     x_client_auth: Optional[str] = Header(default=None),
+    x_human_token: Optional[str] = Header(default=None),
 ):
     verify_client_auth(request, x_client_auth)
+    verify_human_token(request, x_human_token)
     check_rate_limit(request, bucket="analyze", limit=30, window_sec=60)
     url = validate_public_url(payload.url)
     tiktok = is_tiktok_url(url)
 
-    # Fast, zero-cookie YouTube 4K extraction via RapidAPI YTStream when configured
+    # Unlimited Telegram Public Channel Videos & Photos
+    if is_telegram_url(url):
+        tg_data = None
+        for _attempt in range(2):
+            try:
+                tg_data = await asyncio.to_thread(extract_telegram_media, url)
+                if tg_data:
+                    break
+            except Exception:
+                await asyncio.sleep(0.5)
+        if tg_data:
+            if tg_data["video_urls"]:
+                return {
+                    "title": tg_data["title"],
+                    "uploader": tg_data["uploader"],
+                    "platform": "Telegram",
+                    "no_watermark": True,
+                    "is_photo_post": False,
+                    "thumbnail": tg_data["thumbnail"],
+                    "photos": tg_data["photos"],
+                    "duration": None,
+                    "duration_string": tg_data["duration_string"],
+                    "view_count": None,
+                    "webpage_url": tg_data["canonical_url"],
+                    "formats": {
+                        "video": [
+                            {
+                                "id": "tg_v_hd",
+                                "mode": "video",
+                                "height": 1080,
+                                "label": "Original HD",
+                                "badge": "Telegram MP4",
+                                "ext": "MP4",
+                                "fps": None,
+                                "size_text": "Direct HD",
+                                "recommended": True,
+                            }
+                        ],
+                        "audio": [
+                            {
+                                "id": "a_mp3_320",
+                                "mode": "audio",
+                                "bitrate": 320,
+                                "label": "320 kbps",
+                                "badge": "Studio MP3",
+                                "ext": "MP3",
+                                "size_text": "Best size",
+                                "recommended": True,
+                            }
+                        ],
+                    },
+                }
+            if tg_data["photos"]:
+                return {
+                    "title": tg_data["title"],
+                    "uploader": tg_data["uploader"],
+                    "platform": "Telegram",
+                    "no_watermark": True,
+                    "is_photo_post": True,
+                    "thumbnail": tg_data["thumbnail"],
+                    "photos": tg_data["photos"],
+                    "duration": None,
+                    "duration_string": "",
+                    "view_count": None,
+                    "webpage_url": tg_data["canonical_url"],
+                    "formats": {"video": [], "audio": []},
+                }
+
+    # Fast, zero-cookie YouTube 4K extraction via RapidAPI YTStream (with automatic 1st-attempt retry!)
     if is_youtube_url(url) and RAPIDAPI_KEY:
         vid = extract_youtube_id(url)
         if vid:
-            try:
-                rdata = await asyncio.to_thread(fetch_youtube_rapidapi, vid)
-                if rdata:
-                    return build_rapidapi_analyze_response(rdata, vid)
-            except Exception:
-                pass
+            for _attempt in range(2):
+                try:
+                    rdata = await asyncio.to_thread(fetch_youtube_rapidapi, vid)
+                    if rdata:
+                        return build_rapidapi_analyze_response(rdata, vid)
+                except Exception:
+                    await asyncio.sleep(0.5)
 
-    try:
-        info = await asyncio.to_thread(extract_with_resilience, url)
-    except Exception as exc:
-        # Even if YouTube video stream is temporarily rate-limited, STILL return HD Thumbnail via oEmbed!
+    # Unlimited Instagram Reels, Videos, Single HD Photos & Multi-Photo Carousels (auto-retry on transient blip)
+    if is_instagram_url(url):
+        ig_data = None
+        for _attempt in range(2):
+            try:
+                ig_data = await asyncio.to_thread(extract_instagram_rich, url)
+                if ig_data:
+                    break
+            except Exception:
+                await asyncio.sleep(0.6)
+
+        if ig_data:
+            if ig_data["videos"]:
+                qualities = None
+                try:
+                    info = await asyncio.to_thread(extract_with_resilience, ig_data["canonical_url"])
+                    qualities = build_quality_options(info, tiktok_mode=False)
+                except Exception:
+                    v0 = ig_data["videos"][0]
+                    vh = v0.get("height") or 1080
+                    label = f"{vh}p" if vh else "Original HD"
+                    qualities = {
+                        "video": [
+                            {
+                                "id": "ig_v_hd",
+                                "mode": "video",
+                                "height": vh,
+                                "label": label,
+                                "badge": "Original HD",
+                                "ext": "MP4",
+                                "fps": None,
+                                "size_text": "Direct HD",
+                                "recommended": True,
+                            }
+                        ],
+                        "audio": [
+                            {
+                                "id": "a_mp3_320",
+                                "mode": "audio",
+                                "bitrate": 320,
+                                "label": "320 kbps",
+                                "badge": "Studio MP3",
+                                "ext": "MP3",
+                                "size_text": "Best size",
+                                "recommended": True,
+                            }
+                        ],
+                    }
+                return {
+                    "title": ig_data["title"],
+                    "uploader": ig_data["uploader"],
+                    "platform": "Instagram",
+                    "no_watermark": True,
+                    "is_photo_post": False,
+                    "thumbnail": ig_data["thumbnail"],
+                    "photos": ig_data["photos"],
+                    "duration": ig_data["duration"],
+                    "duration_string": ig_data["duration_string"],
+                    "view_count": ig_data["view_count"],
+                    "webpage_url": ig_data["canonical_url"],
+                    "formats": qualities,
+                }
+            if ig_data["photos"]:
+                return {
+                    "title": ig_data["title"],
+                    "uploader": ig_data["uploader"],
+                    "platform": "Instagram",
+                    "no_watermark": True,
+                    "is_photo_post": True,
+                    "thumbnail": ig_data["thumbnail"],
+                    "photos": ig_data["photos"],
+                    "duration": None,
+                    "duration_string": "",
+                    "view_count": ig_data["view_count"],
+                    "webpage_url": ig_data["canonical_url"],
+                    "formats": {"video": [], "audio": []},
+                }
+
+    last_exc = None
+    info = None
+    for _attempt in range(2):
+        try:
+            info = await asyncio.to_thread(extract_with_resilience, url)
+            if info:
+                break
+        except Exception as exc:
+            last_exc = exc
+            await asyncio.sleep(0.6)
+
+    if not info:
         if is_youtube_url(url):
             fallback = await asyncio.to_thread(fetch_youtube_oembed, url)
             if fallback:
-                fallback["notice"] = friendly_media_error(exc)
+                fallback["notice"] = friendly_media_error(last_exc or RuntimeError("Unavailable"))
                 return fallback
-        raise HTTPException(status_code=422, detail=friendly_media_error(exc))
+        raise HTTPException(status_code=422, detail=friendly_media_error(last_exc or RuntimeError("Failed")))
 
     qualities = build_quality_options(info, tiktok_mode=tiktok)
     thumbnail = pick_best_thumbnail(info, url)
@@ -1524,6 +2162,66 @@ def _run_download_job(job_id: str, raw_url: str, req: DownloadRequest):
     url = normalize_media_url(raw_url)
     tiktok = is_tiktok_url(url)
     brand_suffix = (VAULT_STATE["settings"].get("brand_suffix") or "Samiul Downloader").strip()
+
+    # Instant direct HD stream for Telegram public channel videos
+    if is_telegram_url(url) and req.mode == "video":
+        m_tg = re.search(r"(?:t\.me|telegram\.me|telegram\.dog)/(?:s/)?([A-Za-z0-9_]+)/(\d+)", url)
+        ck = f"{m_tg.group(1)}/{m_tg.group(2)}" if m_tg else ""
+        tg_cached = (TG_MEDIA_CACHE.get(ck) or {}).get("data")
+        if not tg_cached:
+            try:
+                tg_cached = extract_telegram_media(url)
+            except Exception:
+                tg_cached = None
+        if tg_cached and tg_cached.get("video_urls"):
+            direct_vid = tg_cached["video_urls"][0]
+            original_title = sanitize_filename(
+                (getattr(req, "title", None) or "").strip() or tg_cached.get("title") or "Telegram Video"
+            )
+            download_name = (
+                f"{original_title} ({brand_suffix}).mp4" if brand_suffix else f"{original_title}.mp4"
+            )
+            job["status"] = "ready"
+            job["stage"] = "Streaming original HD Telegram video..."
+            job["progress"] = 100.0
+            job["remote_stream_url"] = direct_vid
+            job["file_path"] = None
+            job["filename"] = download_name
+            job["filesize"] = None
+            job["filesize_text"] = "Original HD"
+            job["updated_at"] = time.time()
+            record_download_stat("Telegram")
+            return
+
+    # Instant direct HD stream for Instagram Reels/Videos
+    if is_instagram_url(url) and req.mode == "video":
+        m_ig = re.search(r"instagram\.com/(?:[^/]+/)?(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)", url)
+        sc = m_ig.group(1) if m_ig else ""
+        ig_cached = (IG_MEDIA_CACHE.get(sc) or {}).get("data")
+        if not ig_cached:
+            try:
+                ig_cached = extract_instagram_rich(url)
+            except Exception:
+                ig_cached = None
+        if ig_cached and ig_cached.get("videos"):
+            direct_vid = ig_cached["videos"][0]["url"]
+            original_title = sanitize_filename(
+                (getattr(req, "title", None) or "").strip() or ig_cached.get("title") or "Instagram Video"
+            )
+            download_name = (
+                f"{original_title} ({brand_suffix}).mp4" if brand_suffix else f"{original_title}.mp4"
+            )
+            job["status"] = "ready"
+            job["stage"] = "Streaming original HD Instagram video..."
+            job["progress"] = 100.0
+            job["remote_stream_url"] = direct_vid
+            job["file_path"] = None
+            job["filename"] = download_name
+            job["filesize"] = None
+            job["filesize_text"] = "Original HD"
+            job["updated_at"] = time.time()
+            record_download_stat("Instagram")
+            return
 
     # Fast zero-cookie YouTube 4K/MP3 download via RapidAPI YTStream + FFmpeg lossless mux
     if is_youtube_url(url) and RAPIDAPI_KEY:
@@ -1690,8 +2388,10 @@ async def start_download(
     payload: DownloadRequest,
     request: Request,
     x_client_auth: Optional[str] = Header(default=None),
+    x_human_token: Optional[str] = Header(default=None),
 ):
     verify_client_auth(request, x_client_auth)
+    verify_human_token(request, x_human_token)
     check_rate_limit(request, bucket="download", limit=15, window_sec=60)
     url = validate_public_url(payload.url)
     job_id = uuid.uuid4().hex[:16]
